@@ -11,6 +11,23 @@ const fsp = fs.promises;
 const { exec, execSync } = require('child_process');
 const util = require('util');
 const execAsync = util.promisify(exec);
+
+// rename() fails across filesystems (EXDEV) - uploads land in /tmp first, which can be tmpfs
+async function movePath(src, dest) {
+  try {
+    await fsp.rename(src, dest);
+  } catch (e) {
+    if (e.code !== "EXDEV") throw e;
+    const st = await fsp.stat(src);
+    if (st.isDirectory()) {
+      await execAsync("cp", ["-r", src, dest]);
+      await fsp.rm(src, { recursive: true, force: true });
+    } else {
+      await fsp.copyFile(src, dest);
+      await fsp.unlink(src);
+    }
+  }
+}
 const archiver = require('archiver');
 const rateLimit = require('express-rate-limit');
 const helmet = require('helmet');
@@ -740,7 +757,7 @@ app.post('/api/files/rename', authMiddleware, async (req, res) => {
     const resolvedOld = validatePath(oldPath);
     const resolvedNew = validatePath(newPath);
     if (!resolvedOld || !resolvedNew) return res.status(403).json({ error: 'Access denied - path not allowed' });
-    await fsp.rename(resolvedOld, resolvedNew);
+    await movePath(resolvedOld, resolvedNew);
     
     auditLog('file_rename', req.ip, req.get('User-Agent'), { oldPath: resolvedOld, newPath: resolvedNew });
     res.json({ success: true });
@@ -776,7 +793,7 @@ app.post('/api/files/upload', authMiddleware, upload.array('files'), async (req,
     const uploaded = [];
     for (const file of req.files) {
       const dest = path.join(resolved, file.originalname);
-      await fsp.rename(file.path, dest);
+      await movePath(file.path, dest);
       uploaded.push(dest);
     }
     
