@@ -1,0 +1,59 @@
+name: Publish release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to publish, for example v4.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Validate tagged version and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'A stable vMAJOR.MINOR.PATCH tag is required.' >&2
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/contents/package.json?ref=$RELEASE_TAG" --jq '.content' \
+            | base64 --decode > package.json
+          jq -e --arg version "${RELEASE_TAG#v}" '.version == $version' package.json > /dev/null
+          gh api "repos/$GH_REPO/contents/docs/releases/$RELEASE_TAG.md?ref=$RELEASE_TAG" --jq '.content' \
+            | base64 --decode > release-notes.md
+          test -s release-notes.md
+      - name: Publish GitHub release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --json isDraft,isPrerelease > existing-release.json 2>/dev/null; then
+            jq -e '.isDraft == false and .isPrerelease == false' existing-release.json > /dev/null
+            echo "Release $RELEASE_TAG is already published."
+            exit 0
+          fi
+          gh release create "$RELEASE_TAG" \
+            --verify-tag \
+            --title "VPS Manager $RELEASE_TAG" \
+            --notes-file release-notes.md \
+            --latest
