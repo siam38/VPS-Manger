@@ -2,6 +2,7 @@ import React, {
   createContext, useCallback, useContext, useEffect, useMemo, useRef, useState,
 } from 'react';
 import { AlertTriangle, Check, Info, Loader2, X, XCircle } from 'lucide-react';
+import Modal from '../components/Modal';
 
 /**
  * Toast + confirm layer.
@@ -114,29 +115,30 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     schedule(id, kind, o.duration);
   }, [schedule]);
 
+  const activeConfirm = useRef<((value: boolean) => void) | null>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const guardInput = useRef<HTMLInputElement>(null);
   const confirm = useCallback((opts: ConfirmOptions) => {
+    if (activeConfirm.current) return Promise.resolve(false);
     setConfirmInput('');
     return new Promise<boolean>(resolve => {
+      activeConfirm.current = resolve;
       setConfirmState({ ...opts, resolve });
     });
   }, []);
 
   const settleConfirm = useCallback((value: boolean) => {
-    setConfirmState(prev => { prev?.resolve(value); return null; });
+    const resolve = activeConfirm.current;
+    activeConfirm.current = null;
+    setConfirmState(null);
     setConfirmInput('');
+    resolve?.(value);
   }, []);
 
-  // Escape closes the confirm dialog as a cancel.
-  useEffect(() => {
-    if (!confirmState) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.preventDefault(); settleConfirm(false); }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [confirmState, settleConfirm]);
-
-  useEffect(() => () => { timers.current.forEach(clearTimeout); }, []);
+  useEffect(() => () => {
+    timers.current.forEach(clearTimeout);
+    activeConfirm.current?.(false);
+  }, []);
 
   const api = useMemo<ToastApi>(() => ({
     toast,
@@ -173,7 +175,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               key={t.id}
               role={t.kind === 'error' ? 'alert' : 'status'}
               aria-live={t.kind === 'error' ? 'assertive' : 'polite'}
-              className="pointer-events-auto w-full overflow-hidden flex items-start gap-3
+              className="relative pointer-events-auto w-full overflow-hidden flex items-start gap-3
                          bg-surface border border-line rounded-card shadow-2xl
                          pl-3 pr-2 py-2.5 animate-slide-up"
             >
@@ -210,76 +212,32 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
         })}
       </div>
 
-      {/* Confirmation modal */}
       {confirmState && (
-        <div
-          className="fixed inset-0 z-[210] flex items-end sm:items-center justify-center
-                     bg-canvas/80 backdrop-blur-sm p-0 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="confirm-title"
-          onMouseDown={e => { if (e.target === e.currentTarget) settleConfirm(false); }}
-        >
-          <div className="w-full sm:max-w-md bg-surface border border-line
-                          rounded-t-modal sm:rounded-modal shadow-2xl animate-slide-up">
-            <div className="p-5">
-              <div className="flex items-start gap-3">
-                <div
-                  className={`w-9 h-9 rounded-control flex items-center justify-center shrink-0
-                              ${confirmState.danger ? 'bg-danger/10 text-danger' : 'bg-accent/10 text-accent'}`}
-                >
-                  {confirmState.danger
-                    ? <AlertTriangle className="w-4 h-4" aria-hidden="true" />
-                    : <Info className="w-4 h-4" aria-hidden="true" />}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <h2 id="confirm-title" className="text-title font-semibold text-ink">
-                    {confirmState.title}
-                  </h2>
-                  {confirmState.description && (
-                    <p className="text-body text-muted mt-1 whitespace-pre-wrap break-words">
-                      {confirmState.description}
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              {confirmState.requireText && (
-                <div className="mt-4">
-                  <label htmlFor="confirm-guard" className="eyebrow block mb-1.5">
-                    Type <span className="font-mono text-ink">{confirmState.requireText}</span> to confirm
-                  </label>
-                  <input
-                    id="confirm-guard"
-                    autoFocus
-                    value={confirmInput}
-                    onChange={e => setConfirmInput(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter' && !confirmLocked) settleConfirm(true);
-                    }}
-                    className="field font-mono"
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-line">
-              <button className="btn btn-quiet" onClick={() => settleConfirm(false)}>
+        <Modal title={confirmState.title} description={confirmState.description}
+          onClose={() => settleConfirm(false)}
+          initialFocusRef={confirmState.requireText ? guardInput : cancelButton}>
+          <div className="px-6 pb-6">
+            {confirmState.requireText && <div className="mb-6">
+              <label htmlFor="confirm-guard" className="block text-body text-muted mb-2">
+                Type <span className="font-mono text-ink">{confirmState.requireText}</span> to confirm
+              </label>
+              <input id="confirm-guard" ref={guardInput} value={confirmInput}
+                onChange={event => setConfirmInput(event.target.value)}
+                onKeyDown={event => { if (event.key === 'Enter' && !confirmLocked) settleConfirm(true); }}
+                className="field font-mono" autoComplete="off" spellCheck={false} />
+            </div>}
+            <div className="flex items-center justify-end gap-3">
+              <button ref={cancelButton} className="btn btn-quiet" onClick={() => settleConfirm(false)}>
                 {confirmState.cancelLabel || 'Cancel'}
               </button>
-              <button
-                autoFocus={!confirmState.requireText}
-                disabled={confirmLocked}
+              <button disabled={confirmLocked}
                 className={`btn ${confirmState.danger ? 'btn-danger' : 'btn-primary'}`}
-                onClick={() => settleConfirm(true)}
-              >
+                onClick={() => settleConfirm(true)}>
                 {confirmState.confirmLabel || 'Confirm'}
               </button>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
     </ToastContext.Provider>
   );

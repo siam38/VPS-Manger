@@ -13,3 +13,6 @@ server/update-cache.json.tmp
 server/update-config.json.tmp
 server/update-status.json
 server/update-status.json.tmp
+server/.git-sync-runtime/
+server/github-connection.json
+server/github-connection.json.*.tmp

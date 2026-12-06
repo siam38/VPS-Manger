@@ -3,31 +3,24 @@ import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { tags as t } from '@lezer/highlight';
 import type { Extension } from '@codemirror/state';
 
-/**
- * Editor theme, derived from the panel's own tokens rather than a stock
- * one-dark import — the editor should look like part of the product, not a
- * pasted-in widget.
- *
- * Colours match tailwind.config.js: canvas #070d0d, surface #0e1614,
- * line #1e2c2a, ink #e8f2f0, accent #14b8a6.
- */
+/** Graphite chrome with syntax colours reserved for the document itself. */
 
 const C = {
-  canvas: '#070d0d',
-  surface: '#0e1614',
-  raised: '#16211f',
-  line: '#1e2c2a',
-  lineStrong: '#2c3d3a',
-  ink: '#e8f2f0',
-  muted: '#7da19c',
-  subtle: '#5a7f7b',
-  accent: '#14b8a6',
-  accentHover: '#2dd4bf',
-  success: '#22c55e',
-  warning: '#f59e0b',
-  danger: '#ef4444',
-  info: '#06b6d4',
-  violet: '#c084fc',
+  canvas: '#101113',
+  surface: '#17191b',
+  raised: '#212427',
+  line: '#2a2e33',
+  lineStrong: '#3c4249',
+  ink: '#edf0f2',
+  muted: '#a6adb5',
+  subtle: '#8b949e',
+  accent: '#5ee0b5',
+  accentHover: '#8ce9c9',
+  success: '#8bc59c',
+  warning: '#d6bd83',
+  danger: '#e58b8b',
+  info: '#89c6c6',
+  violet: '#bd9ecf',
 };
 
 export const foxclawTheme = EditorView.theme(
@@ -39,11 +32,11 @@ export const foxclawTheme = EditorView.theme(
     },
     '.cm-content': {
       caretColor: C.accent,
-      fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
-      padding: '8px 0 40vh 0', // trailing space so the last line clears the mobile keyboard
+      fontFamily: "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
+      padding: '12px 0 80px 0', // room below the final line
     },
     '.cm-scroller': {
-      fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+      fontFamily: "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
       lineHeight: '1.6',
       overscrollBehavior: 'contain',
       WebkitOverflowScrolling: 'touch',
@@ -55,27 +48,27 @@ export const foxclawTheme = EditorView.theme(
       borderLeftWidth: '2px',
     },
     '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': {
-      backgroundColor: 'rgba(20, 184, 166, 0.22)',
+      backgroundColor: 'rgba(94, 224, 181, 0.22)',
     },
-    '.cm-selectionMatch': { backgroundColor: 'rgba(20, 184, 166, 0.14)' },
+    '.cm-selectionMatch': { backgroundColor: 'rgba(94, 224, 181, 0.12)' },
 
-    '.cm-activeLine': { backgroundColor: 'rgba(26, 43, 42, 0.35)' },
+    '.cm-activeLine': { backgroundColor: 'rgba(166, 173, 181, 0.04)' },
     '.cm-activeLineGutter': {
-      backgroundColor: 'rgba(26, 43, 42, 0.5)',
+      backgroundColor: 'rgba(166, 173, 181, 0.06)',
       color: C.muted,
     },
 
     '.cm-gutters': {
       backgroundColor: C.canvas,
-      color: '#2a3f3d',
+      color: '#8b949e',
       border: 'none',
       borderRight: `1px solid ${C.line}`,
     },
-    '.cm-lineNumbers .cm-gutterElement': { padding: '0 10px 0 6px' },
+    '.cm-lineNumbers .cm-gutterElement': { padding: '0 12px 0 8px' },
     '.cm-foldGutter .cm-gutterElement': { color: C.subtle },
 
     '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': {
-      backgroundColor: 'rgba(20, 184, 166, 0.2)',
+      backgroundColor: 'rgba(94, 224, 181, 0.16)',
       outline: `1px solid ${C.accent}`,
       color: 'inherit',
     },
@@ -88,14 +81,16 @@ export const foxclawTheme = EditorView.theme(
       borderTop: `1px solid ${C.line}`,
     },
     '.cm-panels.cm-panels-bottom': { borderTop: `1px solid ${C.line}` },
-    '.cm-panel': { padding: '6px 8px' },
+    '.cm-panel': { padding: '8px 12px', fontSize: '12px', lineHeight: '20px' },
+    '.cm-panel.cm-search': { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', paddingRight: '32px' },
+    '.cm-panel.cm-search input': { maxWidth: '100%', minWidth: '0' },
     '.cm-panel input, .cm-panel button, .cm-panel select': {
-      fontFamily: 'Inter, system-ui, sans-serif',
+      fontFamily: "'IBM Plex Sans', system-ui, sans-serif",
     },
     '.cm-textfield': {
       backgroundColor: C.canvas,
       border: `1px solid ${C.line}`,
-      borderRadius: '6px',
+      borderRadius: '8px',
       color: C.ink,
       padding: '4px 8px',
     },
@@ -104,16 +99,16 @@ export const foxclawTheme = EditorView.theme(
       backgroundColor: C.raised,
       backgroundImage: 'none',
       border: `1px solid ${C.line}`,
-      borderRadius: '6px',
+      borderRadius: '8px',
       color: C.ink,
-      padding: '4px 10px',
+      padding: '4px 12px',
     },
     '.cm-button:hover': { borderColor: C.lineStrong },
     '.cm-panel.cm-search label': { color: C.muted, fontSize: '12px' },
 
-    '.cm-searchMatch': { backgroundColor: 'rgba(245, 158, 11, 0.25)' },
+    '.cm-searchMatch': { backgroundColor: 'rgba(214, 189, 131, 0.22)' },
     '.cm-searchMatch.cm-searchMatch-selected': {
-      backgroundColor: 'rgba(245, 158, 11, 0.5)',
+      backgroundColor: 'rgba(214, 189, 131, 0.4)',
     },
 
     // Autocomplete
@@ -124,13 +119,13 @@ export const foxclawTheme = EditorView.theme(
       overflow: 'hidden',
     },
     '.cm-tooltip.cm-tooltip-autocomplete > ul': {
-      fontFamily: "'JetBrains Mono', ui-monospace, monospace",
+      fontFamily: "'IBM Plex Mono', ui-monospace, monospace",
       fontSize: '12px',
       maxHeight: '14em',
     },
-    '.cm-tooltip.cm-tooltip-autocomplete > ul > li': { padding: '3px 8px' },
+    '.cm-tooltip.cm-tooltip-autocomplete > ul > li': { padding: '4px 8px' },
     '.cm-tooltip-autocomplete ul li[aria-selected]': {
-      backgroundColor: 'rgba(20, 184, 166, 0.15)',
+      backgroundColor: 'rgba(94, 224, 181, 0.15)',
       color: C.ink,
     },
     '.cm-completionIcon': { color: C.muted },
@@ -140,52 +135,51 @@ export const foxclawTheme = EditorView.theme(
     '.cm-diagnostic-warning': { borderLeftColor: C.warning },
     '.cm-diagnostic-info': { borderLeftColor: C.info },
 
-    '.cm-placeholder': { color: '#3d5955' },
+    '.cm-placeholder': { color: '#8b949e' },
 
     // Bigger hit areas for touch.
     '@media (max-width: 768px)': {
-      '.cm-content': { fontSize: '13px' },
       '.cm-button': { padding: '8px 12px' },
-      '.cm-textfield': { padding: '8px 10px' },
+      '.cm-textfield': { padding: '8px 12px' },
     },
   },
   { dark: true }
 );
 
 export const foxclawHighlight = HighlightStyle.define([
-  { tag: t.comment, color: '#4a6764', fontStyle: 'italic' },
-  { tag: [t.lineComment, t.blockComment, t.docComment], color: '#4a6764', fontStyle: 'italic' },
+  { tag: t.comment, color: '#8b949e' },
+  { tag: [t.lineComment, t.blockComment, t.docComment], color: '#8b949e' },
 
   { tag: [t.keyword, t.modifier, t.controlKeyword, t.moduleKeyword], color: C.violet },
   { tag: [t.operatorKeyword, t.definitionKeyword], color: C.violet },
-  { tag: t.operator, color: '#9fc4c0' },
+  { tag: t.operator, color: '#a6adb5' },
 
-  { tag: [t.string, t.special(t.string)], color: '#4ade80' },
-  { tag: [t.number, t.bool, t.null, t.atom], color: '#fbbf24' },
-  { tag: [t.regexp, t.escape], color: '#fb923c' },
+  { tag: [t.string, t.special(t.string)], color: '#a1d9b0' },
+  { tag: [t.number, t.bool, t.null, t.atom], color: '#e5ce9a' },
+  { tag: [t.regexp, t.escape], color: '#d6bd83' },
 
   { tag: [t.variableName, t.propertyName], color: C.ink },
-  { tag: [t.definition(t.variableName), t.definition(t.propertyName)], color: '#7dd3fc' },
-  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: '#60a5fa' },
+  { tag: [t.definition(t.variableName), t.definition(t.propertyName)], color: '#a7c6e9' },
+  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: '#8cafd6' },
 
-  { tag: [t.typeName, t.className, t.namespace], color: '#5eead4' },
-  { tag: [t.tagName, t.angleBracket], color: '#38bdf8' },
-  { tag: t.attributeName, color: '#a5b4fc' },
-  { tag: t.attributeValue, color: '#4ade80' },
+  { tag: [t.typeName, t.className, t.namespace], color: '#89c6c6' },
+  { tag: [t.tagName, t.angleBracket], color: '#8cafd6' },
+  { tag: t.attributeName, color: '#bd9ecf' },
+  { tag: t.attributeValue, color: '#a1d9b0' },
 
   { tag: [t.meta, t.processingInstruction], color: C.muted },
-  { tag: t.labelName, color: '#f9a8d4' },
+  { tag: t.labelName, color: '#d2a8ba' },
   { tag: t.invalid, color: C.danger, textDecoration: 'underline wavy' },
 
   // Markdown
-  { tag: t.heading, color: C.accentHover, fontWeight: '600' },
-  { tag: t.strong, color: C.ink, fontWeight: '700' },
-  { tag: t.emphasis, color: C.ink, fontStyle: 'italic' },
+  { tag: t.heading, color: C.accentHover, fontWeight: '500' },
+  { tag: t.strong, color: C.ink, fontWeight: '500' },
+  { tag: t.emphasis, color: C.ink },
   { tag: t.strikethrough, textDecoration: 'line-through', color: C.muted },
   { tag: t.link, color: C.accent, textDecoration: 'underline' },
   { tag: t.url, color: C.accent },
-  { tag: t.quote, color: C.muted, fontStyle: 'italic' },
-  { tag: t.monospace, color: '#fbbf24' },
+  { tag: t.quote, color: C.muted },
+  { tag: t.monospace, color: '#e5ce9a' },
   { tag: t.list, color: C.accent },
 
   { tag: t.inserted, color: C.success },

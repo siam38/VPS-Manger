@@ -5,6 +5,17 @@ import type { SearchAddon as SearchAddonType } from '@xterm/addon-search';
 import { getSocket } from '../lib/socket';
 import { termTheme, TERM_BG, SCROLLBACK_DEFAULT, ctrlByte } from '../lib/termTheme';
 
+/** Chunk paste output below the server event budget without splitting Unicode. */
+function sendTerminalInput(socket: ReturnType<typeof getSocket>, terminalId: string, input: string) {
+  for (let start = 0; start < input.length;) {
+    let end = Math.min(input.length, start + 16384);
+    const last = input.charCodeAt(end - 1);
+    if (end < input.length && last >= 0xd800 && last <= 0xdbff) end--;
+    socket.emit('terminal:input', { terminalId, input: input.slice(start, end) });
+    start = end;
+  }
+}
+
 // Local stylesheet. This was previously pulled from cdn.jsdelivr.net on every
 // visit — an external request for a file already sitting in node_modules, which
 // also broke the page offline or behind a strict CSP.
@@ -31,6 +42,7 @@ export type ModState = 'off' | 'once' | 'lock';
 
 interface Props {
   fontSize: number;
+  focused?: boolean;
   scrollback?: number;
   cwd?: string;
   /**
@@ -56,7 +68,7 @@ interface Props {
  * the life of the page. Each pane now owns its lifecycle and tears down cleanly.
  */
 const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function TerminalPane(
-  { fontSize, scrollback = SCROLLBACK_DEFAULT, cwd, mods, onModsUsed, onTitle, onStatus, onSelectionChange, onBell },
+  { fontSize, focused = false, scrollback = SCROLLBACK_DEFAULT, cwd, mods, onModsUsed, onTitle, onStatus, onSelectionChange, onBell },
   ref,
 ) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -65,11 +77,12 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
   const searchRef = useRef<SearchAddonType | null>(null);
   const terminalIdRef = useRef<string | null>(null);
   const disposedRef = useRef(false);
+  const pastingRef = useRef(false);
   const [booted, setBooted] = useState(false);
 
   // Callbacks live in refs so a parent re-render never tears down the terminal.
-  const cbRef = useRef({ onTitle, onStatus, onSelectionChange, onBell, mods, onModsUsed });
-  cbRef.current = { onTitle, onStatus, onSelectionChange, onBell, mods, onModsUsed };
+  const cbRef = useRef({ onTitle, onStatus, onSelectionChange, onBell, mods, onModsUsed, focused });
+  cbRef.current = { onTitle, onStatus, onSelectionChange, onBell, mods, onModsUsed, focused };
 
   useEffect(() => {
     let cancelled = false;
@@ -100,11 +113,11 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
       if (cancelled || !hostRef.current) return;
 
       const term = new Terminal({
-        fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+        fontFamily: "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
         fontSize,
         lineHeight: 1.25,
         letterSpacing: 0,
-        cursorBlink: true,
+        cursorBlink: false,
         cursorStyle: 'bar',
         cursorWidth: 2,
         scrollback,
@@ -128,6 +141,7 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
       term.loadAddon(uni);
       term.unicode.activeVersion = '11';
 
+      term.attachCustomKeyEventHandler(event => !(event.type === 'keydown' && event.ctrlKey && event.shiftKey && ['t', 'w', 'f'].includes(event.key.toLowerCase())));
       term.open(hostRef.current);
 
       termRef.current = term;
@@ -147,11 +161,18 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
       const socket = getSocket();
       cbRef.current.onStatus?.('connecting');
 
+      let createExpired = false;
+      const createTimeout = setTimeout(() => {
+        createExpired = true;
+        cbRef.current.onStatus?.('exited', 'Connection timed out — start a new session');
+      }, 15000);
+      cleanups.push(() => clearTimeout(createTimeout));
       socket.emit(
         'terminal:create',
         { cols: term.cols, rows: term.rows, cwd },
         (res: { success?: boolean; terminalId?: string; error?: string }) => {
-          if (cancelled || disposedRef.current) {
+          clearTimeout(createTimeout);
+          if (cancelled || disposedRef.current || createExpired) {
             // Raced against unmount: kill the PTY we just asked for rather than
             // orphaning a root shell on the server.
             if (res?.terminalId) socket.emit('terminal:destroy', { terminalId: res.terminalId });
@@ -178,7 +199,7 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
            */
           const applyMods = (d: string): string => {
             const m = cbRef.current.mods?.current;
-            if (!m || (m.ctrl === 'off' && m.alt === 'off')) return d;
+            if (pastingRef.current || !m || (m.ctrl === 'off' && m.alt === 'off')) return d;
             if (d.length !== 1) return d; // never rewrite escape sequences or pastes
             let out = d;
             if (m.ctrl !== 'off') {
@@ -190,7 +211,9 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
             return out;
           };
 
-          cleanups.push(term.onData(d => socket.emit('terminal:input', { terminalId: tid, input: applyMods(d) })).dispose);
+          cleanups.push(term.onData(d => {
+            if (terminalIdRef.current === tid) sendTerminalInput(socket, tid, applyMods(d));
+          }).dispose);
           cleanups.push(term.onResize(({ cols, rows }) =>
             socket.emit('terminal:resize', { terminalId: tid, cols, rows }),
           ).dispose);
@@ -205,7 +228,7 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
             cbRef.current.onStatus?.('exited', `Process exited with code ${p.code}`);
             term.writeln(`\r\n\x1b[90m Process exited (${p.code}) \x1b[0m`);
           };
-          const onDisconnect = () => cbRef.current.onStatus?.('disconnected');
+          const onDisconnect = () => { terminalIdRef.current = null; cbRef.current.onStatus?.('disconnected'); };
           const onConnect = () => {
             // The PTY is bound to the previous socket id server-side, so a
             // reconnect cannot resume it. Say so plainly instead of leaving a
@@ -227,7 +250,7 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
           });
 
           setBooted(true);
-          term.focus();
+          if (cbRef.current.focused) term.focus();
         },
       );
 
@@ -250,11 +273,14 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
         /* canvas/DOM fallback is fine — WebGL is absent on some mobile
            browsers and with hardware acceleration disabled */
       }
-    })();
+    })().catch(error => {
+      if (!cancelled) cbRef.current.onStatus?.('exited', error instanceof Error ? error.message : 'Could not load terminal');
+    });
 
     return () => {
       cancelled = true;
       disposedRef.current = true;
+      terminalIdRef.current = null;
       for (const fn of cleanups) { try { fn(); } catch { /* already gone */ } }
       try { termRef.current?.dispose(); } catch { /* already gone */ }
       termRef.current = null;
@@ -274,8 +300,16 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
   }, [fontSize, booted]);
 
   const doFit = useCallback(() => {
+    if (!hostRef.current?.clientWidth || !hostRef.current?.clientHeight) return;
     try { fitRef.current?.fit(); } catch { /* not laid out */ }
   }, []);
+
+  useEffect(() => {
+    if (!hostRef.current) return;
+    const observer = new ResizeObserver(doFit);
+    observer.observe(hostRef.current);
+    return () => observer.disconnect();
+  }, [doFit]);
 
   useImperativeHandle(ref, (): TerminalPaneHandle => ({
     focus: () => termRef.current?.focus(),
@@ -283,7 +317,7 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
     write: d => termRef.current?.write(d),
     send: d => {
       const tid = terminalIdRef.current;
-      if (tid) getSocket().emit('terminal:input', { terminalId: tid, input: d });
+      if (tid) sendTerminalInput(getSocket(), tid, d);
       termRef.current?.scrollToBottom();
     },
     clear: () => termRef.current?.clear(),
@@ -292,10 +326,10 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
       if (!s || !q) return false;
       const opts = {
         decorations: {
-          matchBackground: 'rgba(245,158,11,0.35)',
-          activeMatchBackground: 'rgba(20,184,166,0.55)',
-          matchOverviewRuler: '#f59e0b',
-          activeMatchColorOverviewRuler: '#14b8a6',
+          matchBackground: '#3d3930',
+          activeMatchBackground: '#2b5748',
+          matchOverviewRuler: '#d6bd83',
+          activeMatchColorOverviewRuler: '#5ee0b5',
         },
       };
       return dir === 'next' ? s.findNext(q, opts) : s.findPrevious(q, opts);
@@ -305,22 +339,20 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
       const term = termRef.current;
       if (!term || !term.hasSelection()) return false;
       const text = term.getSelection();
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        return false;
-      }
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable');
+      await navigator.clipboard.writeText(text);
+      return true;
     },
     paste: async () => {
+      const term = termRef.current;
       const tid = terminalIdRef.current;
-      if (!tid) return;
-      try {
-        const text = await navigator.clipboard.readText();
-        if (text) getSocket().emit('terminal:input', { terminalId: tid, input: text });
-      } catch {
-        /* clipboard permission denied — the key bar surfaces the failure */
-      }
+      if (!term || !tid) throw new Error('This shell is no longer connected');
+      if (!navigator.clipboard?.readText) throw new Error('Use Ctrl+Shift+V to paste from your clipboard');
+      const text = await navigator.clipboard.readText();
+      if (termRef.current !== term || terminalIdRef.current !== tid) throw new Error('This shell is no longer connected');
+      pastingRef.current = true;
+      try { term.paste(text); term.scrollToBottom(); }
+      finally { pastingRef.current = false; }
     },
     setFontSize: px => {
       const term = termRef.current;
@@ -337,7 +369,7 @@ const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(function Termin
       {/* Real padding: the prompt was flush against the screen edge on mobile,
           which is the cheapest possible tell that a layout was never checked
           on a phone. */}
-      <div ref={hostRef} className="w-full h-full px-3 py-2 max-md:px-3" />
+      <div ref={hostRef} className="w-full h-full px-4 py-3" />
     </div>
   );
 });

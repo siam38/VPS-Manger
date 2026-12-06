@@ -103,16 +103,16 @@ export function statusTone(status: string): StatusTone {
 }
 
 export const TONE_DOT: Record<StatusTone, string> = {
-  ok: 'bg-emerald-400',
-  warn: 'bg-amber-400',
-  danger: 'bg-red-400',
-  idle: 'bg-dark-500',
+  ok: 'bg-accent',
+  warn: 'bg-warning',
+  danger: 'bg-danger',
+  idle: 'bg-subtle',
 };
 
 export const TONE_TEXT: Record<StatusTone, string> = {
-  ok: 'text-emerald-400',
-  warn: 'text-amber-400',
-  danger: 'text-red-400',
+  ok: 'text-accent',
+  warn: 'text-warning',
+  danger: 'text-danger',
   idle: 'text-subtle',
 };
 
@@ -187,19 +187,19 @@ export function stripAnsi(str: string): string {
 }
 
 export const LEVEL_TEXT: Record<LogLevel, string> = {
-  error: 'text-red-400',
-  warn: 'text-amber-400',
-  info: 'text-sky-300',
+  error: 'text-danger',
+  warn: 'text-warning',
+  info: 'text-ink',
   debug: 'text-subtle',
-  log: 'text-dark-200',
+  log: 'text-muted',
 };
 
 /** Boot persistence, phrased as the three questions people actually mean. */
 export function bootSummary(boot: BootStatus | null, appName: string): {
-  onBoot: boolean;
+  onBoot: boolean | null;
   reason: string;
 } {
-  if (!boot) return { onBoot: false, reason: 'Checking…' };
+  if (!boot) return { onBoot: null, reason: 'Boot status unavailable — open Boot settings to retry' };
   if (!boot.daemonAtBoot) {
     return { onBoot: false, reason: 'PM2 itself does not start at boot on this host' };
   }

@@ -3,61 +3,58 @@ import { useLocation } from 'react-router-dom';
 import {
   checkForUpdate, snoozeUpdate, skipUpdateVersion,
   type UpdateCheck, type SnoozeDuration,
-} from '../lib/update';
+} from './update';
 
-/** Routes that own the full viewport and are usually mid-task. A modal that
- *  steals focus while you are typing a command or editing a file is hostile,
- *  so the prompt queues and appears on the next ordinary page instead. */
+// These routes usually contain work in progress that must keep keyboard focus.
 const SUPPRESSED = ['/terminal', '/files'];
 
-/**
- * Owns the update prompt's *timing*. The check itself is cached server-side;
- * this only decides whether and when the modal is allowed on screen.
- */
 export function useUpdatePrompt() {
   const location = useLocation();
   const [check, setCheck] = useState<UpdateCheck | null>(null);
   const [open, setOpen] = useState(false);
   const shownFor = useRef<string | null>(null);
+  const pending = useRef(false);
+  const suppressed = SUPPRESSED.some(path => location.pathname === path || location.pathname.startsWith(`${path}/`));
 
-  // One check on boot. The server decides freshness, so this is cheap and does
-  // not hit GitHub on every page load.
   useEffect(() => {
     let alive = true;
-    checkForUpdate()
-      .then(r => { if (alive) setCheck(r); })
-      .catch(() => {});
+    checkForUpdate().then(result => { if (alive) setCheck(result); }).catch(() => {});
     return () => { alive = false; };
   }, []);
 
   useEffect(() => {
-    if (!check?.notify?.notify || !check.latestVersion) return;
-    if (SUPPRESSED.includes(location.pathname)) return;
-    // Once per detected version per session: leaving and returning to the
-    // dashboard must not re-open a prompt you already answered.
+    if (!check?.updateAvailable || !check.notify?.notify || !check.latestVersion || suppressed) return;
     if (shownFor.current === check.latestVersion) return;
     shownFor.current = check.latestVersion;
     setOpen(true);
-  }, [check, location.pathname]);
+  }, [check, suppressed]);
 
-  // Escape closes. Registered only while open so it cannot swallow the key
-  // from a page that wants it.
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open]);
-
-  const snooze = useCallback(async (d: SnoozeDuration) => {
-    setOpen(false);
-    await snoozeUpdate(d).catch(() => {});
+  // Close only after the server has stored the choice. Rejections reach the
+  // modal, which keeps the release visible with an error and a retry action.
+  const snooze = useCallback(async (duration: SnoozeDuration) => {
+    if (pending.current) return;
+    pending.current = true;
+    try {
+      const config = await snoozeUpdate(duration);
+      setCheck(previous => previous ? { ...previous, config } : previous);
+      setOpen(false);
+    } finally {
+      pending.current = false;
+    }
   }, []);
 
   const skip = useCallback(async () => {
-    setOpen(false);
-    if (check?.latestVersion) await skipUpdateVersion(check.latestVersion).catch(() => {});
-  }, [check]);
+    if (pending.current || !check?.latestVersion) return;
+    pending.current = true;
+    try {
+      const config = await skipUpdateVersion(check.latestVersion);
+      setCheck(previous => previous ? { ...previous, config } : previous);
+      setOpen(false);
+    } finally {
+      pending.current = false;
+    }
+  }, [check?.latestVersion]);
 
-  return { check, open, close: () => setOpen(false), snooze, skip };
+  const close = useCallback(() => setOpen(false), []);
+  return { check, open: open && !suppressed, close, snooze, skip };
 }

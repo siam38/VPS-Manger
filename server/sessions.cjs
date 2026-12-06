@@ -38,12 +38,17 @@ const STORE_FILE = path.join(__dirname, 'sessions.json');
 
 const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const REUSE_GRACE_MS = 60 * 1000;                // tolerate concurrent-tab races
+const MAX_TOKEN_RECORDS = 8192;                  // bound replay history and sweeps
 const MAX_SESSIONS = 20;                         // cap stored sessions
 const COOKIE_NAME = 'vps_rt';
 
 /** @type {Map<string, any>} keyed by token hash */
 let sessions = new Map();
 let writeQueued = false;
+let writeRunning = false;
+let saveTimer = null;
+let revocationHandler = () => {};
+function notifyRevocation(family) { try { revocationHandler(family); } catch {} }
 
 function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -66,35 +71,51 @@ function load() {
 }
 
 function scheduleSave() {
-  if (writeQueued) return;
   writeQueued = true;
-  setTimeout(async () => {
-    writeQueued = false;
+  if (writeRunning || saveTimer) return;
+  saveTimer = setTimeout(async () => {
+    saveTimer = null;
+    writeRunning = true;
     try {
-      const data = JSON.stringify([...sessions.values()]);
-      const tmp = `${STORE_FILE}.tmp`;
-      // Written 0600: this file is equivalent to a set of live credentials.
-      await fsp.writeFile(tmp, data, { mode: 0o600 });
-      await fsp.rename(tmp, STORE_FILE);
-    } catch { /* non-fatal */ }
+      // Mutations arriving during an async write queue another snapshot. There
+      // is only one writer to the temp file, so an older save cannot win.
+      while (writeQueued) {
+        writeQueued = false;
+        const data = JSON.stringify([...sessions.values()]);
+        const tmp = `${STORE_FILE}.tmp`;
+        try {
+          await fsp.writeFile(tmp, data, { mode: 0o600 });
+          await fsp.rename(tmp, STORE_FILE);
+        } catch { /* non-fatal */ }
+      }
+    } finally { writeRunning = false; }
   }, 250);
 }
 
 function sweep() {
   const now = Date.now();
   for (const [hash, s] of sessions) {
-    // Spent tokens are kept only long enough to detect replay.
-    const cutoff = s.spentAt ? s.spentAt + REUSE_GRACE_MS : s.expiresAt;
-    if (cutoff <= now) sessions.delete(hash);
+    // Keep spent hashes until their credential expiry. Removing them at the
+    // race grace deadline would make post-grace replay detection unreachable.
+    if (s.expiresAt <= now) sessions.delete(hash);
   }
 }
 
 function trim() {
-  if (sessions.size <= MAX_SESSIONS) return;
-  const live = [...sessions.values()]
+  const live = [...sessions.values()].reverse()
     .filter(s => !s.spentAt)
     .sort((a, b) => b.lastUsedAt - a.lastUsedAt);
-  for (const s of live.slice(MAX_SESSIONS)) sessions.delete(s.hash);
+  const keep = new Set(live.slice(0, MAX_SESSIONS).map(s => s.family));
+  const removed = new Set();
+  for (const [hash, session] of sessions) if (!keep.has(session.family)) { sessions.delete(hash); removed.add(session.family); }
+  for (const family of removed) notifyRevocation(family);
+  // Evict whole sign-ins, never just their replay history. A refresh flood may
+  // require signing in again, but cannot turn a stolen spent token invisible.
+  for (const session of live.reverse()) {
+    if (sessions.size <= MAX_TOKEN_RECORDS) break;
+    for (const [hash, entry] of sessions) if (entry.family === session.family) sessions.delete(hash);
+    notifyRevocation(session.family);
+  }
 }
 
 /**
@@ -142,7 +163,7 @@ function rotate(token, { ip, userAgent } = {}) {
     return { ok: false, reason: 'expired' };
   }
 
-  if (existing.spentAt) {
+  if (existing.spentAt !== null) {
     // Already rotated. Within the grace window this is almost certainly two
     // tabs refreshing at the same moment, and punishing that would log the
     // user out for using the app normally. Past it, treat as theft.
@@ -165,11 +186,12 @@ function rotate(token, { ip, userAgent } = {}) {
   });
   next.session.createdAt = existing.createdAt; // preserve original sign-in time
   scheduleSave();
+  if (!sessions.has(next.session.hash)) return { ok: false, reason: 'expired' };
   return { ok: true, token: next.token, session: next.session };
 }
 
 function revoke(token) {
-  if (!token) return false;
+  if (!token || typeof token !== 'string') return false;
   const s = sessions.get(hashToken(token));
   if (!s) return false;
   revokeFamily(s.family);
@@ -178,11 +200,13 @@ function revoke(token) {
 
 function revokeFamily(family) {
   for (const [hash, s] of sessions) if (s.family === family) sessions.delete(hash);
+  notifyRevocation(family);
   scheduleSave();
 }
 
 function revokeAll() {
   sessions.clear();
+  notifyRevocation(null);
   scheduleSave();
 }
 
@@ -204,7 +228,21 @@ function list() {
   return [...byFamily.values()].sort((a, b) => b.lastUsedAt - a.lastUsedAt);
 }
 
+function familyForToken(token) {
+  return typeof token === 'string' ? sessions.get(hashToken(token))?.family || null : null;
+}
+
+function isFamilyActive(family) {
+  if (typeof family !== 'string') return false;
+  const now = Date.now();
+  for (const session of sessions.values()) {
+    if (session.family === family && !session.spentAt && session.expiresAt > now) return true;
+  }
+  return false;
+}
+
 load();
+trim();
 setInterval(() => { sweep(); }, 60 * 60 * 1000).unref();
 
 module.exports = {
@@ -216,4 +254,7 @@ module.exports = {
   revokeFamily,
   revokeAll,
   list,
+  familyForToken,
+  isFamilyActive,
+  setRevocationHandler(handler) { revocationHandler = typeof handler === 'function' ? handler : () => {}; },
 };

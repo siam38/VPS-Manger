@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.cjs tests/*.test.mjs",
+    "preview:audit": "node scripts/audit-preview.mjs",
     "preview": "vite preview",
     "server": "node server/index.cjs",
     "start": "node server/index.cjs",
@@ -71,7 +74,9 @@
   },
   "overrides": {
     "brace-expansion": "^5.0.8",
-    "minimatch": "^10.2.5",
-    "glob": "^11.1.0"
+    "minimatch": "^11.0.10",
+    "glob": "^14.0.6",
+    "ws": "^8.23.1",
+    "qs": "^6.16.1"
   }
 }

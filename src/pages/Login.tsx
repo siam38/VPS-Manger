@@ -1,209 +1,85 @@
-import React, { useState } from 'react';
-import { Lock, Eye, EyeOff, AlertCircle, ShieldCheck, ArrowRight } from 'lucide-react';
+import { useState } from 'react';
+import type { FormEvent } from 'react';
+import { Eye, EyeOff, AlertCircle, ArrowRight, Terminal, FolderOpen, Activity, GitBranch, LockKeyhole } from 'lucide-react';
+import BrandMark from '../components/BrandMark';
 import Footer from '../components/Footer';
 
 interface Props { onLogin: (token: string, expiresIn?: number) => void; }
 
-/**
- * Sign-in.
- *
- * The previous version was a bare card with a lone password field floating in
- * the middle of a black page — functional, but it gave no sense of what you
- * were signing into or that the box was reachable at all.
- *
- * Two changes carry the redesign:
- *
- *  - A branded panel beside the form on desktop, stating what this is and what
- *    it manages. On mobile it collapses to a compact header, because a marketing
- *    column above a password field on a phone is just an obstacle.
- *  - The form now says what happens after: sessions persist, so this is a
- *    once-a-month interaction rather than an every-15-minutes tax.
- */
 export default function Login({ onLogin }: Props) {
   const [password, setPassword] = useState('');
   const [show, setShow] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-
-  const version = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '3.1.0';
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!password) return;
+  const version = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '';
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!password || loading) return;
     setLoading(true);
     setError('');
     try {
-      const res = await fetch('/api/login', {
-        method: 'POST',
-        // The server replies with a Set-Cookie carrying the httpOnly refresh
-        // token. Without credentials:'include' the browser would discard it and
-        // the session would silently die 15 minutes later.
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+      const response = await fetch('/api/login', {
+        method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
       });
-      const data = await res.json();
-      if (res.ok && data.token) {
-        onLogin(data.token, data.expiresIn);
-      } else {
-        setError(data.error || 'That password was not accepted.');
-      }
-    } catch {
-      setError('Could not reach the server. Check that the panel is running.');
-    }
-    setLoading(false);
+      const data = await response.json();
+      if (response.ok && data.token) onLogin(data.token, data.expiresIn);
+      else setError(data.error || 'Password not accepted. Try again.');
+    } catch { setError('The panel could not be reached. Check your connection and try again.'); }
+    finally { setLoading(false); }
   };
-
   return (
     <div className="min-h-[100dvh] flex flex-col bg-canvas">
-      {/* A single soft accent wash. One light source, not a gradient mesh —
-          the panel's whole design rule is that colour has to mean something,
-          and this is the one place it is allowed to just be atmosphere. */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed inset-0 opacity-[0.35]"
-        style={{
-          background:
-            'radial-gradient(60rem 40rem at 20% -10%, rgba(20,184,166,0.16), transparent 60%),' +
-            'radial-gradient(50rem 30rem at 100% 100%, rgba(13,148,136,0.10), transparent 55%)',
-        }}
-      />
-
-      <div className="relative flex-1 flex items-center justify-center px-4 py-8">
-        <div className="w-full max-w-[880px] grid lg:grid-cols-[1.05fr_1fr] gap-8 items-center">
-
-          {/* Brand column — desktop only. */}
-          <div className="hidden lg:block">
-            <div className="flex items-center gap-3 mb-6">
-              <div className="w-11 h-11 rounded-card bg-accent/15 border border-accent/30 flex items-center justify-center shrink-0">
-                <span className="text-page leading-none" aria-hidden="true">🦊</span>
-              </div>
-              <div>
-                <h1 className="text-page font-semibold text-ink leading-tight">VPS Manager</h1>
-                <p className="text-meta text-muted leading-tight font-mono tabular">
-                  v{version}
-                </p>
-              </div>
-            </div>
-
-            <p className="text-body text-subtle leading-relaxed max-w-[38ch] mb-7">
-              Files, shell, processes and deployments for this server — from one
-              place, on any device.
-            </p>
-
-            <ul className="space-y-2.5">
+      <header className="h-20 flex items-center justify-between px-6 md:px-10 shrink-0">
+        <div className="flex items-center gap-3"><BrandMark className="w-8 h-8 text-accent" /><span className="text-title font-medium">VPS Manager</span></div>
+        <span className="font-mono text-label text-subtle">v{version}</span>
+      </header>
+      <main className="flex-1 flex items-center justify-center px-6 py-12 lg:py-16">
+        <div className="w-full max-w-[1040px] grid lg:grid-cols-[1.2fr_1fr] gap-16 lg:gap-24 items-center">
+          <section className="hidden lg:block">
+            <div className="flex items-center gap-2 text-label text-muted mb-6"><span className="status-mark text-accent" />Your Linux control panel</div>
+            <h1 className="text-[48px] leading-[1.12] tracking-[-0.02em] font-normal text-ink max-w-[440px]">One server.<br />Everything in reach.</h1>
+            <p className="text-base leading-7 text-muted max-w-[400px] mt-6">Inspect resources, edit files, open a shell, and keep your applications running.</p>
+            <div className="mt-10 border-t border-line divide-y divide-line max-w-[400px]">
               {[
-                'Full terminal with a real PTY',
-                'Editor with syntax highlighting',
-                'PM2 apps, logs and boot persistence',
-                'Git sync and one-command deploys',
-              ].map(item => (
-                <li key={item} className="flex items-start gap-2.5 text-body text-muted">
-                  <span
-                    className="w-1 h-1 rounded-full bg-accent mt-[0.6rem] shrink-0"
-                    aria-hidden="true"
-                  />
-                  {item}
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          {/* Form column. */}
-          <div className="w-full max-w-[380px] mx-auto lg:mx-0 lg:ml-auto">
-            <div className="card p-7 max-sm:p-6 shadow-2xl shadow-black/40">
-              {/* Compact brand header, mobile only — the column above is hidden
-                  there, and an unlabelled password box is disorienting. */}
-              <div className="lg:hidden flex items-center gap-2.5 mb-6">
-                <div className="w-9 h-9 rounded-card bg-accent/15 border border-accent/30 flex items-center justify-center shrink-0">
-                  <span className="text-title leading-none" aria-hidden="true">🦊</span>
-                </div>
-                <div>
-                  <h1 className="text-title font-semibold text-ink leading-tight">VPS Manager</h1>
-                  <p className="text-label text-muted leading-tight font-mono tabular">v{version}</p>
-                </div>
-              </div>
-
-              <div className="max-lg:hidden mb-6">
-                <h2 className="text-title font-semibold text-ink">Sign in</h2>
-                <p className="text-meta text-muted mt-0.5">
-                  Enter the panel password to continue.
-                </p>
-              </div>
-
-              <form onSubmit={handleSubmit} className="space-y-4">
-                <div>
-                  <label htmlFor="password" className="eyebrow block mb-2">Password</label>
-                  <div className="relative">
-                    <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-subtle pointer-events-none" />
-                    <input
-                      id="password"
-                      type={show ? 'text' : 'password'}
-                      value={password}
-                      onChange={e => setPassword(e.target.value)}
-                      className="field h-11 pl-9 pr-11"
-                      placeholder="Enter password"
-                      autoFocus
-                      autoComplete="current-password"
-                      aria-invalid={!!error}
-                      aria-describedby={error ? 'login-error' : undefined}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShow(!show)}
-                      aria-label={show ? 'Hide password' : 'Show password'}
-                      className="absolute right-1 top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-9 h-9 rounded-control text-subtle hover:text-ink hover:bg-raised transition-colors"
-                    >
-                      {show ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                {error && (
-                  <div
-                    id="login-error"
-                    role="alert"
-                    className="flex items-start gap-2 px-3 py-2 rounded-control bg-danger/10 border border-danger/25"
-                  >
-                    <AlertCircle className="w-4 h-4 text-danger shrink-0 mt-px" />
-                    <span className="text-meta text-danger">{error}</span>
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={loading || !password}
-                  className="btn btn-primary w-full h-11 group"
-                >
-                  {loading ? (
-                    <span className="w-4 h-4 border-2 border-canvas/40 border-t-canvas rounded-full animate-spin" />
-                  ) : (
-                    <>
-                      Sign in
-                      <ArrowRight className="w-4 h-4 transition-transform duration-150 motion-safe:group-hover:translate-x-0.5" />
-                    </>
-                  )}
-                </button>
-              </form>
-
-              {/* Says why you will not be asked again tomorrow. The old panel
-                  expired every 30 minutes with no explanation, which read as
-                  breakage rather than policy. */}
-              <div className="mt-6 pt-5 border-t border-line flex items-start gap-2.5">
-                <ShieldCheck className="w-4 h-4 text-accent shrink-0 mt-px" aria-hidden="true" />
-                <p className="text-meta text-muted leading-snug">
-                  This device stays signed in for 30 days. Sign out any time to
-                  end the session everywhere.
-                </p>
-              </div>
+                { Icon: Activity, title: 'Monitor', text: 'Resources, processes, and PM2 apps' },
+                { Icon: FolderOpen, title: 'Work', text: 'Files and a syntax-aware editor' },
+                { Icon: Terminal, title: 'Connect', text: 'A real terminal in your browser' },
+                { Icon: GitBranch, title: 'Deploy', text: 'Repositories and Git sync' },
+              ].map(({ Icon, title, text }) => <div key={title} className="flex items-center gap-4 py-4">
+                <Icon size={16} className="text-subtle shrink-0" aria-hidden="true" />
+                <span className="text-body text-ink w-16">{title}</span><span className="text-meta text-muted">{text}</span>
+              </div>)}
             </div>
-          </div>
+          </section>
+          <section className="w-full max-w-[400px] mx-auto lg:mx-0">
+            <div className="mb-8"><div className="w-10 h-10 border border-line rounded-control flex items-center justify-center mb-6"><LockKeyhole size={18} className="text-muted" aria-hidden="true" /></div>
+              <h2 className="text-page font-medium">Sign in to your server</h2>
+              <p className="text-body text-muted mt-3">Enter your panel password to continue</p>
+            </div>
+            <form onSubmit={handleSubmit} className="space-y-5">
+              <div><label htmlFor="password" className="block text-body text-ink mb-2">Password</label>
+                <div className="relative"><input id="password" name="password" type={show ? 'text' : 'password'} value={password}
+                  onChange={event => setPassword(event.target.value)} className="field !h-12 pr-12" placeholder="Your panel password"
+                  autoFocus autoComplete="current-password" required disabled={loading}
+                  aria-invalid={!!error} aria-describedby={error ? 'login-error' : 'login-session'} />
+                  <button type="button" onClick={() => setShow(value => !value)} className="btn-icon absolute right-1 top-1/2 -translate-y-1/2"
+                    aria-label={show ? 'Hide password' : 'Show password'} aria-pressed={show}>
+                    {show ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </div>
+              {error && <div id="login-error" role="alert" className="flex items-start gap-2 text-body text-danger"><AlertCircle size={16} className="shrink-0 mt-1" aria-hidden="true" /><span>{error}</span></div>}
+              <button type="submit" disabled={loading || !password} className="btn btn-primary w-full !h-12" aria-busy={loading}>
+                {loading ? <><span className="w-4 h-4 border-2 border-canvas/30 border-t-canvas rounded-full animate-spin" />Signing in…</> : <>Sign in<ArrowRight size={16} aria-hidden="true" /></>}
+              </button>
+            </form>
+            <p id="login-session" className="text-meta text-subtle mt-6 leading-6">This browser stays signed in for up to 30 days. Sign out to end this session.</p>
+            <div className="mt-8 pt-5 border-t border-line flex items-center justify-between gap-4 text-label text-subtle"><span>Single-user access</span><span className="font-mono truncate" title={window.location.hostname}>{window.location.hostname}</span></div>
+          </section>
         </div>
-      </div>
-
-      <div className="relative">
-        <Footer />
-      </div>
+      </main>
+      <Footer />
     </div>
   );
 }

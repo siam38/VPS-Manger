@@ -8,26 +8,12 @@ const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const fs = require('fs');
 const fsp = fs.promises;
-const { exec, execSync } = require('child_process');
+const { exec, execSync, execFile } = require('child_process');
 const util = require('util');
 const execAsync = util.promisify(exec);
+const execFileAsync = util.promisify(execFile);
 
-// rename() fails across filesystems (EXDEV) - uploads land in /tmp first, which can be tmpfs
-async function movePath(src, dest) {
-  try {
-    await fsp.rename(src, dest);
-  } catch (e) {
-    if (e.code !== "EXDEV") throw e;
-    const st = await fsp.stat(src);
-    if (st.isDirectory()) {
-      await execAsync("cp", ["-r", src, dest]);
-      await fsp.rm(src, { recursive: true, force: true });
-    } else {
-      await fsp.copyFile(src, dest);
-      await fsp.unlink(src);
-    }
-  }
-}
+const { createPathValidator, copyPath, movePath, ensureDestinationAvailable, fileErrorStatus, isEntryName } = require('./filesystem.cjs');
 const archiver = require('archiver');
 const rateLimit = require('express-rate-limit');
 const helmet = require('helmet');
@@ -62,12 +48,11 @@ const AUDIT_LOG_FILE = path.join(__dirname, 'audit.log');
 // (/home/debian) or any other distro works without editing source.
 const ALLOWED_BASES = platform.ALLOWED_BASES;
 
+const resolveAllowedPath = createPathValidator(ALLOWED_BASES);
 function validatePath(requestedPath) {
-  const resolved = path.resolve(requestedPath);
-  const allowed = ALLOWED_BASES.some(base => resolved.startsWith(base));
-  if (!allowed) {
-    auditLog('path_traversal_attempt', 'unknown', 'unknown', { path: requestedPath });
-    return null;
+  const resolved = resolveAllowedPath(requestedPath);
+  if (!resolved) {
+    auditLog('path_traversal_attempt', 'unknown', 'unknown', { path: typeof requestedPath === 'string' ? requestedPath.slice(0, 4096) : null });
   }
   return resolved;
 }
@@ -193,7 +178,7 @@ function auditLog(action, ip, userAgent, details = {}) {
     ...details
   });
   
-  fs.appendFileSync(AUDIT_LOG_FILE, logEntry + '\n');
+  try { fs.appendFileSync(AUDIT_LOG_FILE, logEntry + '\n'); } catch { /* logging must not crash socket handlers */ }
 }
 
 // ─── HTTPS Certificate Generation ───
@@ -245,8 +230,10 @@ app.use(compression());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-// Trust proxy for proper IP detection
-app.set('trust proxy', 1);
+// Only configured proxy addresses may supply the client IP. Direct requests
+// must not bypass login limits by rotating X-Forwarded-For.
+const trustedProxies = (process.env.TRUSTED_PROXIES || '').split(',').map(value => value.trim()).filter(Boolean);
+app.set('trust proxy', trustedProxies.length ? trustedProxies : false);
 
 // Serve static frontend
 app.use(express.static(path.join(__dirname, '..', 'dist')));
@@ -290,7 +277,7 @@ function readCookie(req, name) {
  * on. `trust proxy` is already set, so req.secure reflects X-Forwarded-Proto.
  */
 function setRefreshCookie(req, res, token) {
-  const secure = req.secure || req.get('x-forwarded-proto') === 'https';
+  const secure = !!req.secure;
   res.cookie(sessionStore.COOKIE_NAME, token, {
     httpOnly: true,      // unreadable from JavaScript, so XSS cannot lift it
     sameSite: 'strict',  // not sent cross-site, so CSRF cannot drive a refresh
@@ -301,26 +288,31 @@ function setRefreshCookie(req, res, token) {
 }
 
 function clearRefreshCookie(req, res) {
-  const secure = req.secure || req.get('x-forwarded-proto') === 'https';
+  const secure = !!req.secure;
   res.clearCookie(sessionStore.COOKIE_NAME, {
     httpOnly: true, sameSite: 'strict', secure, path: '/api',
   });
 }
 
 function verifyToken(token) {
-  try { return jwt.verify(token, JWT_SECRET); } catch { return null; }
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+    if (!decoded || typeof decoded !== 'object' || decoded.authenticated !== true || !Number.isFinite(decoded.exp)) return null;
+    if (decoded.family && !sessionStore.isFamilyActive(decoded.family)) return null;
+    return decoded;
+  } catch { return null; }
 }
 
 function authMiddleware(req, res, next) {
   const token = req.headers.authorization?.split(' ')[1] || req.query.token;
   if (!token) {
     auditLog('auth_failed', req.ip, req.get('User-Agent'), { reason: 'no_token' });
-    return res.status(401).json({ error: 'No token provided' });
+    return res.status(401).json({ error: 'No token provided', code: 'AUTH_REQUIRED' });
   }
   const decoded = verifyToken(token);
   if (!decoded) {
     auditLog('auth_failed', req.ip, req.get('User-Agent'), { reason: 'invalid_token' });
-    return res.status(401).json({ error: 'Invalid token' });
+    return res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' });
   }
   req.user = decoded;
   next();
@@ -386,11 +378,11 @@ app.post('/api/login', loginLimiter, (req, res) => {
   
   // Success - clear failed attempts and issue credentials
   clearFailedAttempts(clientIP);
-  const token = generateToken({ authenticated: true, ts: Date.now() });
-  const { token: refreshToken } = sessionStore.issue({
+  const { token: refreshToken, session } = sessionStore.issue({
     ip: clientIP,
     userAgent,
   });
+  const token = generateToken({ authenticated: true, family: session.family, ts: Date.now() });
   setRefreshCookie(req, res, refreshToken);
   auditLog('login_attempt', clientIP, userAgent, { result: 'success' });
 
@@ -435,7 +427,7 @@ app.post('/api/refresh', refreshLimiter, (req, res) => {
   }
 
   setRefreshCookie(req, res, result.token);
-  const newToken = generateToken({ authenticated: true, ts: Date.now() });
+  const newToken = generateToken({ authenticated: true, family: result.session.family, ts: Date.now() });
   auditLog('token_refresh', clientIP, userAgent, { result: 'success' });
 
   res.json({ success: true, token: newToken, expiresIn: 900 });
@@ -447,7 +439,11 @@ app.post('/api/refresh', refreshLimiter, (req, res) => {
 // not enough — a refresh token that still validates is a live credential.
 app.post('/api/logout', (req, res) => {
   const presented = readCookie(req, sessionStore.COOKIE_NAME);
-  if (presented) sessionStore.revoke(presented);
+  if (presented) {
+    const family = sessionStore.familyForToken(presented);
+    sessionStore.revoke(presented);
+    for (const socket of io.sockets.sockets.values()) if (family && socket.user?.family === family) socket.disconnect(true);
+  }
   clearRefreshCookie(req, res);
   auditLog('logout', req.ip, req.get('User-Agent'), { result: 'success' });
   res.json({ success: true });
@@ -460,6 +456,7 @@ app.get('/api/sessions', authMiddleware, (req, res) => {
 
 app.post('/api/sessions/revoke-all', authMiddleware, (req, res) => {
   sessionStore.revokeAll();
+  for (const socket of io.sockets.sockets.values()) socket.disconnect(true);
   clearRefreshCookie(req, res);
   auditLog('sessions_revoked', req.ip, req.get('User-Agent'), { scope: 'all' });
   res.json({ success: true });
@@ -685,56 +682,43 @@ app.get('/api/files/list', authMiddleware, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+const fileRevisions = require('./file-revisions.cjs').createFileRevisionStore();
+
 app.get('/api/files/content', authMiddleware, async (req, res) => {
   const filePath = req.query.path;
   if (!filePath) return res.status(400).json({ error: 'path required' });
   try {
     const resolved = validatePath(filePath);
     if (!resolved) return res.status(403).json({ error: 'Access denied - path not allowed' });
-    const st = await fsp.stat(resolved);
-    if (st.isDirectory()) return res.status(400).json({ error: 'Is a directory' });
-    if (st.size > 5 * 1024 * 1024) return res.status(400).json({ error: 'File too large (>5MB)' });
-    // Check binary — only check the bytes actually read
-    const buf = Buffer.alloc(Math.min(512, st.size));
-    const fd = await fsp.open(resolved, 'r');
-    const { bytesRead } = await fd.read(buf, 0, buf.length, 0);
-    await fd.close();
-    if (bytesRead > 0 && buf.slice(0, bytesRead).includes(0)) return res.status(400).json({ error: 'Binary file' });
-    const content = await fsp.readFile(resolved, 'utf8');
-    res.json({ content, path: resolved, size: st.size, modified: st.mtime });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    res.json({ ...await fileRevisions.read(resolved), path: resolved });
+  } catch (e) { res.status(fileErrorStatus(e)).json({ error: e.message }); }
 });
 
 app.post('/api/files/save', authMiddleware, async (req, res) => {
-  const { path: fp, content } = req.body;
-  if (!fp || content === undefined) return res.status(400).json({ error: 'path and content required' });
+  const { path: fp, content, createOnly = false, expectedRevision } = req.body || {};
+  if (typeof fp !== 'string' || typeof content !== 'string' || typeof createOnly !== 'boolean') return res.status(400).json({ error: 'path and content strings, and optional createOnly boolean required' });
   try {
     const resolved = validatePath(fp);
     if (!resolved) return res.status(403).json({ error: 'Access denied - path not allowed' });
     await fsp.mkdir(path.dirname(resolved), { recursive: true });
-    await fsp.writeFile(resolved, content, 'utf8');
-    const st = await fsp.stat(resolved);
-    
+    const saved = await fileRevisions.save(resolved, content, { createOnly, expectedRevision });
     auditLog('file_save', req.ip, req.get('User-Agent'), { path: resolved });
-    
-    // Smart restart: check if saved file belongs to a PM2 app with smart_restart enabled
     const restarted = await smartRestartForPath(resolved);
-    
-    res.json({ success: true, path: resolved, size: st.size, restarted });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    res.json({ success: true, path: resolved, ...saved, restarted });
+  } catch (e) { res.status(fileErrorStatus(e)).json({ error: e.code === 'EEXIST' ? `File already exists: ${fp}` : e.message, code: e.code }); }
 });
 
 app.post('/api/files/mkdir', authMiddleware, async (req, res) => {
-  const { path: dp, name } = req.body;
-  if (!dp || !name) return res.status(400).json({ error: 'path and name required' });
+  const { path: dp, name } = req.body || {};
+  if (typeof dp !== 'string' || !isEntryName(name)) return res.status(400).json({ error: 'path and a single folder name required' });
   try {
     const full = validatePath(path.join(dp, name));
     if (!full) return res.status(403).json({ error: 'Access denied - path not allowed' });
-    await fsp.mkdir(full, { recursive: true });
-    
+    await fsp.mkdir(full);
+
     auditLog('file_mkdir', req.ip, req.get('User-Agent'), { path: full });
     res.json({ success: true, path: full });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(fileErrorStatus(e)).json({ error: e.message }); }
 });
 
 app.delete('/api/files/delete', authMiddleware, async (req, res) => {
@@ -751,57 +735,61 @@ app.delete('/api/files/delete', authMiddleware, async (req, res) => {
 });
 
 app.post('/api/files/rename', authMiddleware, async (req, res) => {
-  const { oldPath, newPath } = req.body;
-  if (!oldPath || !newPath) return res.status(400).json({ error: 'oldPath and newPath required' });
+  const { oldPath, newPath } = req.body || {};
+  if (typeof oldPath !== 'string' || typeof newPath !== 'string') return res.status(400).json({ error: 'oldPath and newPath required' });
   try {
     const resolvedOld = validatePath(oldPath);
     const resolvedNew = validatePath(newPath);
     if (!resolvedOld || !resolvedNew) return res.status(403).json({ error: 'Access denied - path not allowed' });
     await movePath(resolvedOld, resolvedNew);
-    
+
     auditLog('file_rename', req.ip, req.get('User-Agent'), { oldPath: resolvedOld, newPath: resolvedNew });
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(fileErrorStatus(e)).json({ error: e.message }); }
 });
 
 app.post('/api/files/copy', authMiddleware, async (req, res) => {
-  const { sourcePath, destPath } = req.body;
-  if (!sourcePath || !destPath) return res.status(400).json({ error: 'sourcePath and destPath required' });
+  const { sourcePath, destPath } = req.body || {};
+  if (typeof sourcePath !== 'string' || typeof destPath !== 'string') return res.status(400).json({ error: 'sourcePath and destPath required' });
   try {
     const resolvedSource = validatePath(sourcePath);
     const resolvedDest = validatePath(destPath);
     if (!resolvedSource || !resolvedDest) return res.status(403).json({ error: 'Access denied - path not allowed' });
-    
-    const st = await fsp.stat(resolvedSource);
-    if (st.isDirectory()) {
-      await execAsync('cp', ['-r', resolvedSource, resolvedDest]);
-    } else {
-      await fsp.copyFile(resolvedSource, resolvedDest);
-    }
-    
+    await copyPath(resolvedSource, resolvedDest);
+
     auditLog('file_copy', req.ip, req.get('User-Agent'), { sourcePath: resolvedSource, destPath: resolvedDest });
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(fileErrorStatus(e)).json({ error: e.message }); }
 });
 
-app.post('/api/files/upload', authMiddleware, upload.array('files'), async (req, res) => {
+app.post('/api/files/upload', authMiddleware, upload.array('files', 100), async (req, res) => {
   const uploadDir = req.body.path || '/';
   if (!req.files?.length) return res.status(400).json({ error: 'No files' });
   try {
     const resolved = validatePath(uploadDir);
     if (!resolved) return res.status(403).json({ error: 'Access denied - path not allowed' });
-    const uploaded = [];
+    if (!(await fsp.stat(resolved)).isDirectory()) return res.status(400).json({ error: 'Upload path must be a directory' });
+    const destinations = new Set();
+    const uploads = [];
+    // Check the whole batch before moving any file, including duplicate names.
     for (const file of req.files) {
-      const dest = path.join(resolved, file.originalname);
-      await movePath(file.path, dest);
-      uploaded.push(dest);
+      if (!isEntryName(file.originalname)) return res.status(400).json({ error: 'Invalid upload filename' });
+      const dest = validatePath(path.join(resolved, file.originalname));
+      if (!dest) return res.status(403).json({ error: 'Access denied - path not allowed' });
+      if (destinations.has(dest)) return res.status(409).json({ error: `Duplicate upload filename: ${file.originalname}` });
+      await ensureDestinationAvailable(dest);
+      destinations.add(dest);
+      uploads.push({ file, dest });
     }
-    
+    for (const { file, dest } of uploads) await movePath(file.path, dest);
+    const uploaded = [...destinations];
     auditLog('file_upload', req.ip, req.get('User-Agent'), { files: uploaded });
     res.json({ success: true, files: uploaded });
   } catch (e) {
-    for (const f of req.files) { try { await fsp.unlink(f.path); } catch {} }
-    res.status(500).json({ error: e.message });
+    res.status(fileErrorStatus(e)).json({ error: e.message });
+  } finally {
+    // Multer has already written these files, including rejected requests.
+    for (const file of req.files) { try { await fsp.unlink(file.path); } catch {} }
   }
 });
 
@@ -847,11 +835,12 @@ app.get('/api/processes/list', authMiddleware, async (req, res) => {
 
 app.post('/api/processes/kill', authMiddleware, async (req, res) => {
   const { pid, signal = 'TERM' } = req.body;
-  if (!pid) return res.status(400).json({ error: 'pid required' });
+  const processId = Number(pid);
+  if (!/^[1-9]\d*$/.test(String(pid)) || !Number.isSafeInteger(processId) || processId > 2147483647) return res.status(400).json({ error: 'positive integer pid required' });
   const valid = ['TERM', 'KILL', 'HUP', 'INT', 'QUIT', 'STOP', 'CONT'];
   if (!valid.includes(signal)) return res.status(400).json({ error: 'Invalid signal' });
   try {
-    await execAsync(`kill -${signal} ${pid}`);
+    process.kill(processId, `SIG${signal}`);
     
     auditLog('process_kill', req.ip, req.get('User-Agent'), { pid, signal });
     res.json({ success: true, message: `Sent ${signal} to ${pid}` });
@@ -862,7 +851,7 @@ app.post('/api/processes/kill', authMiddleware, async (req, res) => {
 async function smartRestartForPath(filePath) {
   try {
     const resolved = path.resolve(filePath);
-    const { stdout } = await execAsync('pm2 jlist');
+    const { stdout } = await execFileAsync('pm2', ['jlist']);
     const apps = JSON.parse(stdout || '[]');
     const restarted = [];
     for (const app of apps) {
@@ -872,7 +861,7 @@ async function smartRestartForPath(filePath) {
         // Check if smart_restart is enabled for this app
         const smartRestart = env.env && env.env.PANEL_SMART_RESTART;
         if (smartRestart === 'true' || smartRestart === '1') {
-          await execAsync(`pm2 restart "${app.name}"`);
+          await execFileAsync('pm2', ['restart', pm2Target(app.name)]);
           restarted.push(app.name);
         }
       }
@@ -884,84 +873,28 @@ async function smartRestartForPath(filePath) {
 // Restart PM2 app by name (for git-sync integration)
 async function restartPm2App(appName) {
   try {
-    await execAsync(`pm2 restart "${appName}"`);
+    await execFileAsync('pm2', ['restart', pm2Target(appName)]);
     return true;
   } catch { return false; }
 }
 
 // ─── Smart Restart toggle for PM2 apps ───
 app.post('/api/pm2/smart-restart', authMiddleware, async (req, res) => {
-  const { name, enabled } = req.body;
-  if (!name) return res.status(400).json({ error: 'name required' });
   try {
-    // Set env var PANEL_SMART_RESTART on the app
-    if (enabled) {
-      await execAsync(`pm2 set "${name}:PANEL_SMART_RESTART" "true" 2>/dev/null || true`);
-      // Use ecosystem restart to inject the env var
-      const { stdout } = await execAsync('pm2 jlist');
-      const apps = JSON.parse(stdout || '[]');
-      const app = apps.find(a => a.name === name);
-      if (app) {
-        const env = app.pm2_env || {};
-        const ecoPath = path.join(os.tmpdir(), `pm2-sr-${name}-${Date.now()}.json`);
-        const ecosystem = {
-          apps: [{
-            name,
-            script: env.pm_exec_path,
-            cwd: env.pm_cwd || env.cwd,
-            exec_mode: (env.exec_mode || 'fork').replace('_mode', ''),
-            instances: env.instances || 1,
-            watch: env.watch || false,
-            ignore_watch: env.ignore_watch || undefined,
-            interpreter: env.exec_interpreter || 'node',
-            autorestart: env.autorestart !== false,
-            env: { ...((env.env || {})), PANEL_SMART_RESTART: 'true' },
-          }]
-        };
-        fs.writeFileSync(ecoPath, JSON.stringify(ecosystem, null, 2));
-        await execAsync(`pm2 delete "${name}" && pm2 start ${ecoPath}`);
-        try { fs.unlinkSync(ecoPath); } catch {}
-        await execAsync('pm2 save');
-      }
-    } else {
-      // Disable: restart without the env var
-      const { stdout } = await execAsync('pm2 jlist');
-      const apps = JSON.parse(stdout || '[]');
-      const app = apps.find(a => a.name === name);
-      if (app) {
-        const env = app.pm2_env || {};
-        const newEnv = { ...(env.env || {}) };
-        delete newEnv.PANEL_SMART_RESTART;
-        const ecoPath = path.join(os.tmpdir(), `pm2-sr-${name}-${Date.now()}.json`);
-        const ecosystem = {
-          apps: [{
-            name,
-            script: env.pm_exec_path,
-            cwd: env.pm_cwd || env.cwd,
-            exec_mode: (env.exec_mode || 'fork').replace('_mode', ''),
-            instances: env.instances || 1,
-            watch: env.watch || false,
-            ignore_watch: env.ignore_watch || undefined,
-            interpreter: env.exec_interpreter || 'node',
-            autorestart: env.autorestart !== false,
-            env: newEnv,
-          }]
-        };
-        fs.writeFileSync(ecoPath, JSON.stringify(ecosystem, null, 2));
-        await execAsync(`pm2 delete "${name}" && pm2 start ${ecoPath}`);
-        try { fs.unlinkSync(ecoPath); } catch {}
-        await execAsync('pm2 save');
-      }
-    }
-    auditLog('pm2_smart_restart_toggle', req.ip, req.get('User-Agent'), { name, enabled });
-    res.json({ success: true, name, smart_restart: !!enabled });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const result = await require('./pm2-recovery.cjs').setSmartRestart(req.body || {}, { run: execFileAsync });
+    auditLog('pm2_smart_restart_toggle', req.ip, req.get('User-Agent'), { name: req.body?.name, enabled: req.body?.enabled, success: result.success, restored: result.restored });
+    res.status(result.success ? 200 : 500).json(result);
+  } catch (error) { res.status(error.status || 500).json({ success: false, error: error.status ? error.message : 'Unable to change app configuration' }); }
 });
+
+function pm2Target(value) {
+  return gitOperand(typeof value === 'number' ? String(value) : value, 'app name or ID');
+}
 
 // ─── PM2 routes ───
 app.get('/api/pm2/list', authMiddleware, async (req, res) => {
   try {
-    const { stdout } = await execAsync('pm2 jlist');
+    const { stdout } = await execFileAsync('pm2', ['jlist']);
     res.json(JSON.parse(stdout || '[]'));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -970,7 +903,7 @@ app.post('/api/pm2/start', authMiddleware, async (req, res) => {
   const { name_or_id } = req.body;
   if (!name_or_id) return res.status(400).json({ error: 'name_or_id required' });
   try {
-    await execAsync(`pm2 start "${name_or_id}"`);
+    await execFileAsync('pm2', ['start', pm2Target(name_or_id)]);
     
     auditLog('pm2_start', req.ip, req.get('User-Agent'), { name_or_id });
     res.json({ success: true, message: `Started ${name_or_id}` });
@@ -981,7 +914,7 @@ app.post('/api/pm2/stop', authMiddleware, async (req, res) => {
   const { name_or_id } = req.body;
   if (!name_or_id) return res.status(400).json({ error: 'name_or_id required' });
   try {
-    await execAsync(`pm2 stop "${name_or_id}"`);
+    await execFileAsync('pm2', ['stop', pm2Target(name_or_id)]);
     
     auditLog('pm2_stop', req.ip, req.get('User-Agent'), { name_or_id });
     res.json({ success: true, message: `Stopped ${name_or_id}` });
@@ -992,7 +925,7 @@ app.post('/api/pm2/restart', authMiddleware, async (req, res) => {
   const { name_or_id } = req.body;
   if (!name_or_id) return res.status(400).json({ error: 'name_or_id required' });
   try {
-    await execAsync(`pm2 restart "${name_or_id}"`);
+    await execFileAsync('pm2', ['restart', pm2Target(name_or_id)]);
     
     auditLog('pm2_restart', req.ip, req.get('User-Agent'), { name_or_id });
     res.json({ success: true, message: `Restarted ${name_or_id}` });
@@ -1003,7 +936,7 @@ app.post('/api/pm2/delete', authMiddleware, async (req, res) => {
   const { name_or_id } = req.body;
   if (!name_or_id) return res.status(400).json({ error: 'name_or_id required' });
   try {
-    await execAsync(`pm2 delete "${name_or_id}"`);
+    await execFileAsync('pm2', ['delete', pm2Target(name_or_id)]);
     
     auditLog('pm2_delete', req.ip, req.get('User-Agent'), { name_or_id });
     res.json({ success: true, message: `Deleted ${name_or_id}` });
@@ -1012,22 +945,18 @@ app.post('/api/pm2/delete', authMiddleware, async (req, res) => {
 
 app.get('/api/pm2/logs/:name', authMiddleware, async (req, res) => {
   try {
-    const { stdout } = await execAsync(`pm2 logs "${req.params.name}" --nostream --lines 200`);
+    const { stdout } = await execFileAsync('pm2', ['logs', pm2Target(req.params.name), '--nostream', '--lines', '200']);
     res.json({ logs: stdout });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.post('/api/pm2/start-new', authMiddleware, async (req, res) => {
-  const { script, name, cwd } = req.body;
-  if (!script || !name) return res.status(400).json({ error: 'script and name required' });
   try {
-    let cmd = `pm2 start "${script}" --name "${name}"`;
-    if (cwd) cmd += ` --cwd "${cwd}"`;
-    await execAsync(cmd);
-    
-    auditLog('pm2_start_new', req.ip, req.get('User-Agent'), { script, name, cwd });
-    res.json({ success: true, message: `Started ${name}` });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    if (req.body?.cwd && !validatePath(req.body.cwd)) return res.status(403).json({ error: 'Access denied - working directory not allowed' });
+    const result = await require('./pm2.cjs').startAdvanced({ ...req.body, saveForBoot: false }, { run: execFileAsync });
+    auditLog('pm2_start_new', req.ip, req.get('User-Agent'), { script: req.body.script, name: req.body.name, cwd: req.body.cwd });
+    res.json(result);
+  } catch (error) { res.status(error.status || 500).json({ error: error.status === 400 ? error.message : 'Unable to start app' }); }
 });
 
 // ─── PM2 Extended Routes ───
@@ -1036,7 +965,8 @@ app.post('/api/pm2/start-new', authMiddleware, async (req, res) => {
 app.get('/api/pm2/browse-dirs', authMiddleware, async (req, res) => {
   try {
     const dirPath = req.query.path || platform.DEFAULT_PATH;
-    const resolvedPath = path.resolve(dirPath);
+    const resolvedPath = validatePath(dirPath);
+    if (!resolvedPath) return res.status(403).json({ error: 'Access denied - path not allowed' });
     const entries = await fsp.readdir(resolvedPath, { withFileTypes: true });
     
     const dirs = entries
@@ -1078,7 +1008,7 @@ app.get('/api/pm2/browse-dirs', authMiddleware, async (req, res) => {
 // Extended app detail
 app.get('/api/pm2/app-detail/:name', authMiddleware, async (req, res) => {
   try {
-    const { stdout } = await execAsync('pm2 jlist');
+    const { stdout } = await execFileAsync('pm2', ['jlist']);
     const apps = JSON.parse(stdout || '[]');
     const app_data = apps.find(a => a.name === req.params.name);
     if (!app_data) return res.status(404).json({ error: 'App not found' });
@@ -1114,75 +1044,12 @@ app.get('/api/pm2/app-detail/:name', authMiddleware, async (req, res) => {
 
 // Start with advanced options
 app.post('/api/pm2/start-advanced', authMiddleware, async (req, res) => {
-  const { script, name, cwd, exec_mode, instances, watch, watch_type, ignore_watch, watch_only,
-    max_memory_restart, env, cron_restart, args, node_args, interpreter, autorestart } = req.body;
-  if (!script || !name) return res.status(400).json({ error: 'script and name required' });
-
   try {
-    // When watch is enabled, use ecosystem file for proper watch support
-    if (watch) {
-      const defaultIgnore = ['node_modules', '.git', '*.db', '*.db-journal', '*.db-wal', '*.sqlite', '*.sqlite3', '*.log', 'logs'];
-
-      let watchValue, ignoreValue;
-
-      if (watch_type === 'only' && watch_only) {
-        // "Watch Only" mode: watch specific files/folders only
-        const targets = Array.isArray(watch_only) ? watch_only : watch_only.split(',').map(s => s.trim()).filter(Boolean);
-        watchValue = targets;
-        ignoreValue = undefined; // not needed since we're being specific
-      } else {
-        // "Watch All" mode: watch everything, ignore patterns
-        watchValue = true;
-        const userIgnore = Array.isArray(ignore_watch) ? ignore_watch : (typeof ignore_watch === 'string' && ignore_watch.trim() ? ignore_watch.split(',').map(s => s.trim()).filter(Boolean) : []);
-        ignoreValue = [...new Set([...defaultIgnore, ...userIgnore])];
-      }
-
-      const ecosystem = {
-        apps: [{
-          name,
-          script,
-          cwd: cwd || undefined,
-          exec_mode: exec_mode === 'cluster' ? 'cluster' : 'fork',
-          instances: exec_mode === 'cluster' ? (instances || 'max') : 1,
-          watch: watchValue,
-          ignore_watch: ignoreValue,
-          max_memory_restart: max_memory_restart || undefined,
-          cron_restart: cron_restart || undefined,
-          node_args: node_args || undefined,
-          interpreter: interpreter || 'node',
-          autorestart: autorestart !== false,
-          args: args || undefined,
-          env: (env && Object.keys(env).length > 0) ? env : undefined,
-        }]
-      };
-
-      const ecoPath = path.join(os.tmpdir(), `pm2-eco-${name}-${Date.now()}.json`);
-      fs.writeFileSync(ecoPath, JSON.stringify(ecosystem, null, 2));
-      await execAsync(`pm2 start ${ecoPath}`);
-      try { fs.unlinkSync(ecoPath); } catch {}
-    } else {
-      let cmd = `pm2 start "${script}" --name "${name}"`;
-      if (cwd) cmd += ` --cwd "${cwd}"`;
-      if (exec_mode === 'cluster') {
-        cmd += ' -i ' + (instances || 'max');
-      }
-      if (max_memory_restart) cmd += ` --max-memory-restart "${max_memory_restart}"`;
-      if (cron_restart) cmd += ` --cron-restart "${cron_restart}"`;
-      if (args) cmd += ` -- ${args}`;
-      if (node_args) cmd += ` --node-args="${node_args}"`;
-      if (interpreter) cmd += ` --interpreter "${interpreter}"`;
-      if (autorestart === false) cmd += ' --no-autorestart';
-      if (env && Object.keys(env).length > 0) {
-        const envStr = Object.entries(env).map(([k, v]) => `${k}=${v}`).join(' ');
-        cmd = envStr + ' ' + cmd;
-      }
-      await execAsync(cmd);
-    }
-
-    await execAsync('pm2 save');
-    auditLog('pm2_start_advanced', req.ip, req.get('User-Agent'), { script, name, cwd, exec_mode });
-    res.json({ success: true, message: `Started ${name}` });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    if (req.body?.cwd && !validatePath(req.body.cwd)) return res.status(403).json({ error: 'Access denied - working directory not allowed' });
+    const result = await require('./pm2.cjs').startAdvanced(req.body || {}, { run: execFileAsync });
+    auditLog('pm2_start_advanced', req.ip, req.get('User-Agent'), { script: req.body.script, name: req.body.name, cwd: req.body.cwd, exec_mode: req.body.exec_mode, savedForBoot: result.savedForBoot });
+    res.json(result);
+  } catch (error) { res.status(error.status || 500).json({ error: error.status === 400 ? error.message : 'Unable to start app' }); }
 });
 
 // Graceful reload
@@ -1190,7 +1057,7 @@ app.post('/api/pm2/reload', authMiddleware, async (req, res) => {
   const { name_or_id } = req.body;
   if (!name_or_id) return res.status(400).json({ error: 'name_or_id required' });
   try {
-    await execAsync(`pm2 reload "${name_or_id}"`);
+    await execFileAsync('pm2', ['reload', pm2Target(name_or_id)]);
     auditLog('pm2_reload', req.ip, req.get('User-Agent'), { name_or_id });
     res.json({ success: true, message: `Reloaded ${name_or_id}` });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1201,7 +1068,7 @@ app.post('/api/pm2/flush', authMiddleware, async (req, res) => {
   const { name_or_id } = req.body;
   if (!name_or_id) return res.status(400).json({ error: 'name_or_id required' });
   try {
-    await execAsync(`pm2 flush "${name_or_id}"`);
+    await execFileAsync('pm2', ['flush', pm2Target(name_or_id)]);
     auditLog('pm2_flush', req.ip, req.get('User-Agent'), { name_or_id });
     res.json({ success: true, message: `Flushed logs for ${name_or_id}` });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1212,7 +1079,7 @@ app.post('/api/pm2/reset', authMiddleware, async (req, res) => {
   const { name_or_id } = req.body;
   if (!name_or_id) return res.status(400).json({ error: 'name_or_id required' });
   try {
-    await execAsync(`pm2 reset "${name_or_id}"`);
+    await execFileAsync('pm2', ['reset', pm2Target(name_or_id)]);
     auditLog('pm2_reset', req.ip, req.get('User-Agent'), { name_or_id });
     res.json({ success: true, message: `Reset counters for ${name_or_id}` });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1223,7 +1090,7 @@ app.post('/api/pm2/scale', authMiddleware, async (req, res) => {
   const { name, instances } = req.body;
   if (!name || instances === undefined) return res.status(400).json({ error: 'name and instances required' });
   try {
-    await execAsync(`pm2 scale "${name}" ${instances}`);
+    await execFileAsync('pm2', ['scale', pm2Target(name), String(boundedLimit(instances, 128))]);
     auditLog('pm2_scale', req.ip, req.get('User-Agent'), { name, instances });
     res.json({ success: true, message: `Scaled ${name} to ${instances}` });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1430,7 +1297,7 @@ app.post('/api/pm2/resurrect', authMiddleware, async (req, res) => {
 // PM2 monit - CPU/memory snapshot
 app.get('/api/pm2/monit/:name', authMiddleware, async (req, res) => {
   try {
-    const { stdout } = await execAsync('pm2 jlist');
+    const { stdout } = await execFileAsync('pm2', ['jlist']);
     const apps = JSON.parse(stdout || '[]');
     const app_data = apps.find(a => a.name === req.params.name);
     if (!app_data) return res.status(404).json({ error: 'App not found' });
@@ -1450,10 +1317,32 @@ const GIT_SYNC_CONFIG = path.join(__dirname, '..', 'git-sync-config.json');
 // SSH identity and HOME resolved at boot by platform.cjs. Hard-coding
 // /home/ubuntu meant git ran as a stranger on any other host: no user.name,
 // no key, every push failing with a useless auth error.
+function requireText(value, label, max = 4096) {
+  if (typeof value !== 'string' || !value || value.length > max || value.includes('\0')) throw Object.assign(new Error(`Invalid ${label}`), { status: 400 });
+  return value;
+}
+function gitOperand(value, label) {
+  const text = requireText(value, label);
+  if (text.startsWith('-') || /[\r\n]/.test(text)) throw Object.assign(new Error(`Invalid ${label}`), { status: 400 });
+  return text;
+}
+function boundedLimit(value, max) {
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 1 || number > max) throw Object.assign(new Error(`limit must be 1-${max}`), { status: 400 });
+  return number;
+}
+
 function gitExec(cwd, cmd) {
+  cwd = validatePath(cwd);
+  if (!cwd) throw Object.assign(new Error('Access denied - repository path not allowed'), { status: 403 });
   // Use array form to avoid shell interpretation of special characters like |
-  const args = cmd.match(/"[^"]*"|'[^']*'|\S+/g).map(a => a.replace(/^["']|["']$/g, ''));
-  const out = require('child_process').execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 30000, env: platform.gitEnv() });
+  const args = Array.isArray(cmd) ? cmd : cmd.split(/\s+/);
+  let out;
+  try { out = require('child_process').execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 30000, env: platform.gitEnv(), stdio: ['ignore', 'pipe', 'pipe'] }); }
+  catch (error) {
+    const conflict = /conflict|would be overwritten|non-fast-forward|not possible to fast-forward/i.test(String(error.stderr || ''));
+    throw Object.assign(new Error(conflict ? 'Git operation requires manual reconciliation; local work was retained' : 'Git operation failed; check repository status and remote access'), { status: conflict ? 409 : 500 });
+  }
   // Trailing whitespace only. A full .trim() ate the LEADING column of
   // `status --porcelain`, whose format is a two-character XY code then a
   // space: an unstaged modification is " M package-lock.json", so trimming
@@ -1463,30 +1352,19 @@ function gitExec(cwd, cmd) {
   return out.replace(/\s+$/, '');
 }
 
-/** Parse `git status --porcelain` into { status, file } pairs.
- *
- *  Centralised because the same substring arithmetic was repeated at five
- *  call sites, and renames arrive as "R  old -> new" where the interesting
- *  name is the destination. */
-function parsePorcelain(raw) {
-  return String(raw || '')
-    .split('\n')
-    .filter(l => l.length > 3)
-    .map(l => {
-      const status = l.substring(0, 2).trim();
-      let file = l.substring(3);
-      const arrow = file.indexOf(' -> ');
-      if (arrow !== -1) file = file.slice(arrow + 4);
-      return { status, file: file.replace(/^"|"$/g, '') };
-    });
-}
+const { parsePorcelain, literalFileArgs } = require('./git-worktree.cjs');
 
 function loadGitSyncConfig() {
-  try { return JSON.parse(fs.readFileSync(GIT_SYNC_CONFIG, 'utf8')); } catch { return { repos: {} }; }
+  try {
+    const config = JSON.parse(fs.readFileSync(GIT_SYNC_CONFIG, 'utf8'));
+    return config && config.repos && typeof config.repos === 'object' && !Array.isArray(config.repos) ? config : { repos: {} };
+  } catch { return { repos: {} }; }
 }
 
 function saveGitSyncConfig(config) {
-  fs.writeFileSync(GIT_SYNC_CONFIG, JSON.stringify(config, null, 2));
+  const tmp = `${GIT_SYNC_CONFIG}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, GIT_SYNC_CONFIG);
 }
 
 app.get('/api/git/repos', authMiddleware, (req, res) => {
@@ -1521,39 +1399,39 @@ app.get('/api/git/info', authMiddleware, (req, res) => {
     const remote = gitExec(repo, 'remote -v').split('\n').filter(l => l.includes('(push)')).map(l => { const p = l.split(/\s+/); return { name: p[0], url: p[1] }; });
     const lc = gitExec(repo, 'log -1 --format=%H%x09%s%x09%an%x09%ar').split('\t');
     res.json({ branch, branches, remotes: remote, lastCommit: { hash: lc[0], message: lc[1], author: lc[2], time: lc[3] } });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.get('/api/git/status', authMiddleware, (req, res) => {
   const { repo } = req.query;
   if (!repo) return res.status(400).json({ error: 'repo required' });
   try {
-    const raw = gitExec(repo, 'status --porcelain');
+    const raw = gitExec(repo, ['status', '--porcelain=v1', '-z']);
     const files = parsePorcelain(raw);
     let ahead = 0, behind = 0;
     try { ahead = parseInt(gitExec(repo, 'rev-list @{u}..HEAD --count')); } catch {}
     try { behind = parseInt(gitExec(repo, 'rev-list HEAD..@{u} --count')); } catch {}
     res.json({ files, ahead, behind });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.get('/api/git/log', authMiddleware, (req, res) => {
   const { repo, limit = 20 } = req.query;
   if (!repo) return res.status(400).json({ error: 'repo required' });
   try {
-    const raw = gitExec(repo, `log --oneline -${limit} --format=%H%x09%s%x09%an%x09%ar`);
+    const raw = gitExec(repo, ['log', '--oneline', `-${boundedLimit(limit, 200)}`, '--format=%H%x09%s%x09%an%x09%ar']);
     const commits = raw ? raw.split('\n').filter(l => l).map(l => { const [hash, message, author, time] = l.split('\t'); return { hash, message, author, time }; }) : [];
     res.json({ commits });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.get('/api/git/diff', authMiddleware, (req, res) => {
   const { repo, file } = req.query;
   if (!repo) return res.status(400).json({ error: 'repo required' });
   try {
-    const diff = file ? gitExec(repo, `diff -- "${file}"`) : gitExec(repo, 'diff');
+    const diff = file ? gitExec(repo, literalFileArgs('diff', requireText(file, 'file'))) : gitExec(repo, 'diff');
     res.json({ diff: diff || 'No changes' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/stage', authMiddleware, (req, res) => {
@@ -1561,19 +1439,19 @@ app.post('/api/git/stage', authMiddleware, (req, res) => {
   if (!repo) return res.status(400).json({ error: 'repo required' });
   try {
     if (!files || !files.length || (files.length === 1 && files[0] === '.')) { gitExec(repo, 'add -A'); }
-    else { files.forEach(f => gitExec(repo, `add "${f}"`)); }
+    else { files.forEach(f => gitExec(repo, literalFileArgs('add', requireText(f, 'file')))); }
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/commit', authMiddleware, (req, res) => {
   const { repo, message } = req.body;
   if (!repo || !message) return res.status(400).json({ error: 'repo and message required' });
   try {
-    gitExec(repo, `commit -m "${message.replace(/"/g, '\\"')}"`);
+    gitExec(repo, ['commit', '-m', requireText(message, 'message', 65536)]);
     auditLog('git_commit', req.ip, req.get('User-Agent'), { repo, message });
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/pull', authMiddleware, async (req, res) => {
@@ -1581,7 +1459,7 @@ app.post('/api/git/pull', authMiddleware, async (req, res) => {
   if (!repo) return res.status(400).json({ error: 'repo required' });
   try {
     const br = branch || gitExec(repo, 'branch --show-current');
-    const output = gitExec(repo, `pull ${remote} ${br} --no-edit`);
+    const output = gitExec(repo, ['pull', '--no-edit', gitOperand(remote, 'remote'), gitOperand(br, 'branch')]);
     auditLog('git_pull', req.ip, req.get('User-Agent'), { repo });
     
     // Smart restart: check if any PM2 app runs from this repo
@@ -1598,7 +1476,7 @@ app.post('/api/git/pull', authMiddleware, async (req, res) => {
     } catch {}
     
     res.json({ success: true, output, restarted });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/push', authMiddleware, (req, res) => {
@@ -1606,47 +1484,73 @@ app.post('/api/git/push', authMiddleware, (req, res) => {
   if (!repo) return res.status(400).json({ error: 'repo required' });
   try {
     const br = branch || gitExec(repo, 'branch --show-current');
-    const output = gitExec(repo, `push ${remote} ${br} ${force ? '--force' : ''}`);
+    const output = gitExec(repo, ['push', ...(force === true ? ['--force-with-lease'] : []), gitOperand(remote, 'remote'), gitOperand(br, 'branch')]);
     auditLog('git_push', req.ip, req.get('User-Agent'), { repo, force });
     res.json({ success: true, output });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/checkout', authMiddleware, (req, res) => {
   const { repo, branch } = req.body;
   if (!repo || !branch) return res.status(400).json({ error: 'repo and branch required' });
-  try { gitExec(repo, `checkout ${branch}`); res.json({ success: true }); }
-  catch (e) { res.status(500).json({ error: e.message }); }
+  try { gitExec(repo, ['checkout', gitOperand(branch, 'branch')]); res.json({ success: true }); }
+  catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/discard', authMiddleware, (req, res) => {
   const { repo, file } = req.body;
   if (!repo || !file) return res.status(400).json({ error: 'repo and file required' });
-  try { gitExec(repo, `checkout -- "${file}"`); res.json({ success: true }); }
-  catch (e) { res.status(500).json({ error: e.message }); }
+  try { gitExec(repo, literalFileArgs('checkout', requireText(file, 'file'))); res.json({ success: true }); }
+  catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 // Auto-sync config
 app.get('/api/git/sync/config', authMiddleware, (req, res) => { res.json(loadGitSyncConfig()); });
 
+let gitDaemonLaunching = false;
+function notifyGitSyncDaemon(startIfMissing) {
+  const daemonStatus = require('./git-sync-status.cjs');
+  if (daemonStatus.signalSyncDaemon()) return;
+  if (!startIfMissing || gitDaemonLaunching) return;
+  gitDaemonLaunching = true;
+  try {
+    const child = require('child_process').spawn(process.execPath, [path.join(__dirname, '..', 'git-sync-daemon.cjs')], { cwd: path.join(__dirname, '..'), detached: true, stdio: 'ignore', env: { ...process.env } });
+    child.on('error', () => { gitDaemonLaunching = false; });
+    child.unref();
+  } catch { gitDaemonLaunching = false; }
+  setTimeout(() => { gitDaemonLaunching = false; }, 5000).unref?.();
+}
+
 app.post('/api/git/sync/config', authMiddleware, (req, res) => {
-  const { repo, enabled, intervalSeconds = 30, autoPush = true, autoPull = true, autoResolveConflicts = true, commitMessage = 'auto-sync: {timestamp}', pm2App } = req.body;
-  if (!repo) return res.status(400).json({ error: 'repo required' });
-  const config = loadGitSyncConfig();
-  config.repos[repo] = { enabled, intervalSeconds, autoPush, autoPull, autoResolveConflicts, commitMessage, pm2App: pm2App || undefined };
-  saveGitSyncConfig(config);
-  try { execSync('kill -USR1 $(cat /tmp/git-sync-daemon.pid) 2>/dev/null'); } catch {}
-  res.json({ success: true, config: config.repos[repo] });
+  const { repo, enabled, intervalSeconds = 30, autoPush = true, autoPull = true, autoResolveConflicts = false, commitMessage = 'auto-sync: {timestamp}', pm2App } = req.body || {};
+  try {
+    const resolved = validatePath(repo);
+    if (!resolved) return res.status(403).json({ error: 'Access denied - repository path not allowed' });
+    for (const value of [enabled, autoPush, autoPull, autoResolveConflicts]) if (typeof value !== 'boolean') return res.status(400).json({ error: 'Sync options must be booleans' });
+    const seconds = Number(intervalSeconds);
+    if (!Number.isFinite(seconds) || seconds < 5 || seconds > 3600) return res.status(400).json({ error: 'intervalSeconds must be 5-3600' });
+    requireText(commitMessage, 'commit message', 4096);
+    if (pm2App) pm2Target(pm2App);
+    const config = loadGitSyncConfig();
+    if (!Object.hasOwn(config.repos, resolved) && Object.keys(config.repos).length >= 200) return res.status(400).json({ error: 'Repository sync limit reached' });
+    config.repos[resolved] = { enabled, intervalSeconds: seconds, autoPush, autoPull, autoResolveConflicts, commitMessage, pm2App: pm2App || undefined };
+    saveGitSyncConfig(config);
+    // Starting sync is an explicit mutation; reading status never launches it.
+    notifyGitSyncDaemon(enabled);
+    res.json({ success: true, config: config.repos[resolved] });
+  } catch (error) { res.status(error.status || 500).json({ error: error.status ? error.message : 'Unable to save sync configuration' }); }
 });
 
 app.delete('/api/git/sync/config', authMiddleware, (req, res) => {
-  const { repo } = req.query;
-  if (!repo) return res.status(400).json({ error: 'repo required' });
-  const config = loadGitSyncConfig();
-  delete config.repos[repo];
-  saveGitSyncConfig(config);
-  try { execSync('kill -USR1 $(cat /tmp/git-sync-daemon.pid) 2>/dev/null'); } catch {}
-  res.json({ success: true });
+  const repo = validatePath(req.query.repo);
+  if (!repo) return res.status(403).json({ error: 'Access denied - repository path not allowed' });
+  try {
+    const config = loadGitSyncConfig();
+    delete config.repos[repo];
+    saveGitSyncConfig(config);
+    notifyGitSyncDaemon(false);
+    res.json({ success: true });
+  } catch { res.status(500).json({ error: 'Unable to remove sync configuration' }); }
 });
 
 // ─── STASH ENDPOINTS ───
@@ -1658,21 +1562,21 @@ app.post('/api/git/stash', authMiddleware, (req, res) => {
     if (!status || !status.trim()) {
       return res.json({ success: true, stashed: false, message: 'No changes to stash' });
     }
-    gitExec(repo, `stash push -m "${message.replace(/"/g, '\\"')}"`);
+    gitExec(repo, ['stash', 'push', '-m', requireText(message, 'message', 65536)]);
     auditLog('git_stash', req.ip, req.get('User-Agent'), { repo, message });
     res.json({ success: true, stashed: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/stash/pop', authMiddleware, (req, res) => {
   const { repo, stashRef } = req.body;
   if (!repo) return res.status(400).json({ error: 'repo required' });
   try {
-    const cmd = stashRef ? `stash pop ${stashRef}` : 'stash pop';
+    const cmd = stashRef ? ['stash', 'pop', gitOperand(stashRef, 'stash reference')] : ['stash', 'pop'];
     const output = gitExec(repo, cmd);
     auditLog('git_stash_pop', req.ip, req.get('User-Agent'), { repo, stashRef });
     res.json({ success: true, output });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.get('/api/git/stash/list', authMiddleware, (req, res) => {
@@ -1685,7 +1589,7 @@ app.get('/api/git/stash/list', authMiddleware, (req, res) => {
       return { ref: parts[0], message: parts[1] || 'No message' };
     }) : [];
     res.json({ stashes });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 // ─── BRANCH MANAGEMENT ENDPOINTS ───
@@ -1693,30 +1597,30 @@ app.post('/api/git/branch/create', authMiddleware, (req, res) => {
   const { repo, name } = req.body;
   if (!repo || !name) return res.status(400).json({ error: 'repo and name required' });
   try {
-    gitExec(repo, `checkout -b ${name}`);
+    gitExec(repo, ['checkout', '-b', gitOperand(name, 'branch')]);
     auditLog('git_branch_create', req.ip, req.get('User-Agent'), { repo, name });
     res.json({ success: true, branch: name });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/branch/delete', authMiddleware, (req, res) => {
   const { repo, name } = req.body;
   if (!repo || !name) return res.status(400).json({ error: 'repo and name required' });
   try {
-    gitExec(repo, `branch -D ${name}`);
+    gitExec(repo, ['branch', '-D', gitOperand(name, 'branch')]);
     auditLog('git_branch_delete', req.ip, req.get('User-Agent'), { repo, name });
     res.json({ success: true, branch: name });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/branch/checkout', authMiddleware, (req, res) => {
-  const { repo, name } = req.body;
+  const { repo, name = req.body.branch } = req.body;
   if (!repo || !name) return res.status(400).json({ error: 'repo and name required' });
   try {
-    gitExec(repo, `checkout ${name}`);
+    gitExec(repo, ['checkout', gitOperand(name, 'branch')]);
     auditLog('git_branch_checkout', req.ip, req.get('User-Agent'), { repo, name });
     res.json({ success: true, branch: name });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.get('/api/git/branches', authMiddleware, (req, res) => {
@@ -1729,8 +1633,8 @@ app.get('/api/git/branches', authMiddleware, (req, res) => {
       const name = b.replace(/^\*?\s+/, '').trim().replace('remotes/origin/', '');
       return { name, isCurrent, isRemote: b.includes('remotes/') };
     }).filter(b => !b.isRemote);
-    res.json({ branches });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    res.json({ branches, current: gitExec(repo, 'branch --show-current') });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 // ─── TAG MANAGEMENT ENDPOINTS ───
@@ -1738,34 +1642,34 @@ app.post('/api/git/tag/create', authMiddleware, (req, res) => {
   const { repo, name, message = '' } = req.body;
   if (!repo || !name) return res.status(400).json({ error: 'repo and name required' });
   try {
-    const cmd = message ? `tag -a ${name} -m "${message.replace(/"/g, '\\"')}"` : `tag ${name}`;
+    const cmd = message ? ['tag', '-a', gitOperand(name, 'tag'), '-m', requireText(message, 'message', 65536)] : ['tag', gitOperand(name, 'tag')];
     gitExec(repo, cmd);
     auditLog('git_tag_create', req.ip, req.get('User-Agent'), { repo, name, message });
     res.json({ success: true, tag: name });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.delete('/api/git/tag', authMiddleware, (req, res) => {
   const { repo, name } = req.body;
   if (!repo || !name) return res.status(400).json({ error: 'repo and name required' });
   try {
-    gitExec(repo, `tag -d ${name}`);
+    gitExec(repo, ['tag', '-d', gitOperand(name, 'tag')]);
     auditLog('git_tag_delete', req.ip, req.get('User-Agent'), { repo, name });
     res.json({ success: true, tag: name });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.get('/api/git/tags', authMiddleware, (req, res) => {
   const { repo, limit = 50 } = req.query;
   if (!repo) return res.status(400).json({ error: 'repo required' });
   try {
-    const raw = gitExec(repo, `tag -l -n${limit} --format=%(refname:short)%00%(contents:subject)`);
+    const raw = gitExec(repo, ['tag', '-l', `-n${boundedLimit(limit, 200)}`, '--format=%(refname:short)%00%(contents:subject)']);
     const tags = raw ? raw.split('\n').filter(l => l).map(l => {
       const parts = l.split('\0');
       return { name: parts[0], message: parts[1] || '' };
     }) : [];
     res.json({ tags });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 // ─── MERGE ENDPOINTS ───
@@ -1773,10 +1677,10 @@ app.post('/api/git/merge', authMiddleware, (req, res) => {
   const { repo, branch } = req.body;
   if (!repo || !branch) return res.status(400).json({ error: 'repo and branch required' });
   try {
-    const output = gitExec(repo, `merge ${branch}`);
+    const output = gitExec(repo, ['merge', gitOperand(branch, 'branch')]);
     auditLog('git_merge', req.ip, req.get('User-Agent'), { repo, branch });
     res.json({ success: true, output });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/merge/abort', authMiddleware, (req, res) => {
@@ -1786,7 +1690,7 @@ app.post('/api/git/merge/abort', authMiddleware, (req, res) => {
     gitExec(repo, 'merge --abort');
     auditLog('git_merge_abort', req.ip, req.get('User-Agent'), { repo });
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.get('/api/git/merge/status', authMiddleware, (req, res) => {
@@ -1794,41 +1698,38 @@ app.get('/api/git/merge/status', authMiddleware, (req, res) => {
   if (!repo) return res.status(400).json({ error: 'repo required' });
   try {
     const status = gitExec(repo, 'status --porcelain');
-    const hasConflicts = status && (status.includes('UU') || status.includes('AA') || status.includes('DD'));
+    const isConflict = line => /^(?:DD|AU|UD|UA|DU|AA|UU) /.test(line);
+    const hasConflicts = !!status && status.split('\n').some(isConflict);
     const conflictedFiles = hasConflicts
       ? status.split('\n')
-          .filter(l => l.startsWith('UU') || l.startsWith('AA') || l.startsWith('DD'))
+          .filter(isConflict)
           .map(l => l.substring(3).trim())
       : [];
     res.json({ hasConflicts, conflictedFiles });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.get('/api/git/sync/status', authMiddleware, (req, res) => {
-  let running = false;
-  let pid = null;
-  try {
-    pid = fs.readFileSync('/tmp/git-sync-daemon.pid', 'utf8').trim();
-    execSync(`kill -0 ${pid}`);
-    running = true;
-  } catch {
-    // Daemon not running — try to auto-start it
-    try {
-      execSync('systemctl start git-sync-daemon 2>/dev/null || (cd "' + path.join(__dirname, '..') + '" && nohup node git-sync-daemon.cjs >> /tmp/git-sync-daemon.log 2>&1 &)', { timeout: 5000 });
-    } catch {}
-    // Re-check after start attempt
-    try {
-      pid = fs.readFileSync('/tmp/git-sync-daemon.pid', 'utf8').trim();
-      execSync(`kill -0 ${pid}`);
-      running = true;
-    } catch { pid = null; }
-  }
-  let logs = '';
-  try { logs = fs.readFileSync('/tmp/git-sync-daemon.log', 'utf8').split('\n').slice(-50).join('\n'); } catch {}
-  res.json({ running, pid: pid ? parseInt(pid) : null, logs });
+  res.json(require('./git-sync-status.cjs').readSyncStatus());
 });
 
 // ─── GitHub Setup Routes ───
+const GITHUB_CONNECTION_FILE = path.join(__dirname, 'github-connection.json');
+let githubDisconnected = false;
+try { githubDisconnected = JSON.parse(fs.readFileSync(GITHUB_CONNECTION_FILE, 'utf8')).disconnected === true; } catch {}
+let githubConnection = { connected: false, username: null, checked: false, disconnected: githubDisconnected };
+function setGithubConnection(connection) {
+  const filename = `${GITHUB_CONNECTION_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(filename, JSON.stringify({ disconnected: connection.disconnected === true }), { mode: 0o600, flag: 'wx' });
+    fs.renameSync(filename, GITHUB_CONNECTION_FILE);
+  } finally { try { fs.unlinkSync(filename); } catch {} }
+  githubConnection = connection;
+}
+function gitGlobal(args) {
+  try { return require('child_process').execFileSync('git', args, { encoding: 'utf8', timeout: 10000, env: platform.gitEnv(), stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+  catch { throw new Error('Unable to read or update Git identity'); }
+}
 
 app.get('/api/git/github/status', authMiddleware, (req, res) => {
   try {
@@ -1836,11 +1737,11 @@ app.get('/api/git/github/status', authMiddleware, (req, res) => {
       configured: false,
       gitUser: { name: null, email: null },
       sshKey: { exists: false, type: null, publicKey: null },
-      github: { connected: false, username: null }
+      github: { ...githubConnection }
     };
-    try { status.gitUser.name = execSync('git config --global user.name', { encoding: 'utf8' }).trim(); } catch {}
-    try { status.gitUser.email = execSync('git config --global user.email', { encoding: 'utf8' }).trim(); } catch {}
-    const homeDir = require('os').homedir();
+    try { status.gitUser.name = gitGlobal(['config', '--global', 'user.name']); } catch {}
+    try { status.gitUser.email = gitGlobal(['config', '--global', 'user.email']); } catch {}
+    const homeDir = platform.SSH.home;
     const keyPaths = [path.join(homeDir, '.ssh', 'id_ed25519'), path.join(homeDir, '.ssh', 'id_rsa')];
     for (const kp of keyPaths) {
       if (fs.existsSync(kp)) {
@@ -1850,258 +1751,96 @@ app.get('/api/git/github/status', authMiddleware, (req, res) => {
         break;
       }
     }
-    if (status.sshKey.exists) {
-      try {
-        const output = execSync('ssh -T git@github.com -o StrictHostKeyChecking=no -o ConnectTimeout=5 2>&1', { encoding: 'utf8', timeout: 10000 });
-        if (output.includes('successfully authenticated')) { status.github.connected = true; const m = output.match(/Hi ([^!]+)!/); if (m) status.github.username = m[1]; }
-      } catch (e) {
-        const output = (e.stdout || '') + (e.stderr || '');
-        if (output.includes('successfully authenticated')) { status.github.connected = true; const m = output.match(/Hi ([^!]+)!/); if (m) status.github.username = m[1]; }
-      }
-    }
-    status.configured = !!(status.gitUser.name && status.gitUser.email && status.sshKey.exists && status.github.connected);
+    status.configured = !!(status.gitUser.name && status.gitUser.email && status.sshKey.exists && status.github.connected && !status.github.disconnected);
     res.json(status);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/github/setup', authMiddleware, (req, res) => {
   const { name, email } = req.body;
   if (!name || !email) return res.status(400).json({ error: 'name and email required' });
   try {
-    execSync(`git config --global user.name "${name.replace(/"/g, '\\"')}"`, { timeout: 10000 });
-    execSync(`git config --global user.email "${email.replace(/"/g, '\\"')}"`, { timeout: 10000 });
+    gitGlobal(['config', '--global', 'user.name', requireText(name, 'name', 200)]);
+    gitGlobal(['config', '--global', 'user.email', requireText(email, 'email', 320)]);
+    setGithubConnection({ connected: false, username: null, checked: false, disconnected: false });
     res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/github/generate-key', authMiddleware, (req, res) => {
-  const { email, force = false } = req.body;
+  const { email, force = false } = req.body || {};
   try {
-    const homeDir = require('os').homedir();
-    const sshDir = path.join(homeDir, '.ssh');
-    const keyPath = path.join(sshDir, 'id_ed25519');
-    if (!fs.existsSync(sshDir)) fs.mkdirSync(sshDir, { mode: 0o700 });
-    if (fs.existsSync(keyPath) && !force) return res.status(400).json({ error: 'SSH key already exists. Use force to overwrite.' });
     let keyEmail = email;
-    if (!keyEmail) try { keyEmail = execSync('git config --global user.email', { encoding: 'utf8' }).trim(); } catch {}
-    if (!keyEmail) return res.status(400).json({ error: 'Email required' });
-    if (fs.existsSync(keyPath)) fs.unlinkSync(keyPath);
-    if (fs.existsSync(keyPath + '.pub')) fs.unlinkSync(keyPath + '.pub');
-    execSync(`ssh-keygen -t ed25519 -C "${keyEmail}" -f "${keyPath}" -N ""`, { timeout: 30000 });
-    const publicKey = fs.readFileSync(keyPath + '.pub', 'utf8').trim();
-    res.json({ success: true, publicKey });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    if (!keyEmail) try { keyEmail = gitGlobal(['config', '--global', 'user.email']); } catch {}
+    const result = require('./ssh-keys.cjs').generateKeyPair({ home: platform.SSH.home, email: keyEmail, force }, { run: require('child_process').execFileSync });
+    platform.SSH.keyPath = result.keyPath;
+    platform.SSH.keyType = 'ed25519';
+    let connectionStateSaved = true;
+    try { setGithubConnection({ connected: false, username: null, checked: false, disconnected: false }); }
+    catch { connectionStateSaved = false; githubConnection = { connected: false, username: null, checked: false, disconnected: true }; }
+    res.json({ success: true, publicKey: result.publicKey, connectionStateSaved, ...(connectionStateSaved ? {} : { warning: 'SSH key pair was replaced, but the panel connection state could not be saved' }) });
+  } catch (error) { res.status(error.status || 500).json({ error: error.status ? error.message : 'Unable to generate SSH key pair; existing keys were retained', ...(error.restored !== undefined ? { restored: error.restored } : {}), ...(error.recoveryDirectory ? { recoveryDirectory: error.recoveryDirectory } : {}) }); }
 });
 
 app.get('/api/git/github/public-key', authMiddleware, (req, res) => {
   try {
-    const homeDir = require('os').homedir();
+    const homeDir = platform.SSH.home;
     const keyPaths = [path.join(homeDir, '.ssh', 'id_ed25519.pub'), path.join(homeDir, '.ssh', 'id_rsa.pub')];
     for (const kp of keyPaths) {
       if (fs.existsSync(kp)) return res.json({ success: true, publicKey: fs.readFileSync(kp, 'utf8').trim() });
     }
     res.status(404).json({ error: 'No SSH public key found' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.post('/api/git/github/test-connection', authMiddleware, (req, res) => {
+  let output = '';
   try {
-    const output = execSync('ssh -T git@github.com -o StrictHostKeyChecking=no -o ConnectTimeout=10 2>&1', { encoding: 'utf8', timeout: 15000 });
-    let connected = false, username = null;
-    if (output.includes('successfully authenticated')) { connected = true; const m = output.match(/Hi ([^!]+)!/); if (m) username = m[1]; }
-    res.json({ connected, username });
-  } catch (e) {
-    const output = (e.stdout || '') + (e.stderr || '');
-    let connected = false, username = null;
-    if (output.includes('successfully authenticated')) { connected = true; const m = output.match(/Hi ([^!]+)!/); if (m) username = m[1]; }
-    res.json({ connected, username, error: connected ? null : (output || e.message) });
-  }
+    output = require('child_process').execFileSync('ssh', ['-T', '-i', platform.SSH.keyPath, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', 'git@github.com'], { encoding: 'utf8', timeout: 15000, env: platform.gitEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (error) { output = String(error.stdout || '') + String(error.stderr || ''); }
+  const connected = output.includes('successfully authenticated');
+  const username = connected ? output.match(/Hi ([^!]+)!/)?.[1] || null : null;
+  try { setGithubConnection({ connected, username, checked: true, disconnected: false }); }
+  catch { return res.status(500).json({ connected: false, username: null, error: 'Unable to save panel connection state' }); }
+  res.json({ connected, username, error: connected ? null : 'SSH connection failed; check the key and GitHub access' });
 });
 
 app.post('/api/git/github/disconnect', authMiddleware, (req, res) => {
   try {
-    const homeDir = require('os').homedir();
-    for (const k of ['id_ed25519', 'id_rsa']) {
-      const kp = path.join(homeDir, '.ssh', k);
-      if (fs.existsSync(kp)) fs.unlinkSync(kp);
-      if (fs.existsSync(kp + '.pub')) fs.unlinkSync(kp + '.pub');
-    }
-    try { execSync('git config --global --unset user.name', { timeout: 10000 }); } catch {}
-    try { execSync('git config --global --unset user.email', { timeout: 10000 }); } catch {}
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    // This panel borrows a host identity. Disconnecting must not delete keys or
+    // alter the global Git identity used by unrelated repositories/services.
+    setGithubConnection({ connected: false, username: null, checked: false, disconnected: true });
+    res.json({ success: true, sharedIdentityPreserved: true });
+  } catch { res.status(500).json({ error: 'Unable to save panel connection state' }); }
 });
 
 app.post('/api/git/github/clone', authMiddleware, (req, res) => {
   const { url, path: clonePath, branch } = req.body;
   if (!url || !clonePath) return res.status(400).json({ error: 'url and path required' });
   try {
-    const parentDir = path.dirname(clonePath);
+    const destination = validatePath(clonePath);
+    if (!destination) return res.status(403).json({ error: 'Access denied - clone path not allowed' });
+    if (fs.existsSync(destination)) return res.status(409).json({ error: 'Clone destination already exists' });
+    const parentDir = path.dirname(destination);
     if (!fs.existsSync(parentDir)) fs.mkdirSync(parentDir, { recursive: true });
-    const cmd = branch ? `git clone -b ${branch} "${url}" "${clonePath}"` : `git clone "${url}" "${clonePath}"`;
-    execSync(cmd, { timeout: 120000 });
-    auditLog('git_clone', req.ip, req.get('User-Agent'), { url, clonePath, branch });
+    const args = ['clone', ...(branch ? ['-b', gitOperand(branch, 'branch')] : []), '--', requireText(url, 'url'), destination];
+    try { require('child_process').execFileSync('git', args, { timeout: 120000, env: platform.gitEnv(), stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch { throw new Error('Clone failed; check repository access and destination'); }
+    auditLog('git_clone', req.ip, req.get('User-Agent'), { clonePath: destination, branch });
     // Do NOT auto-enable sync - user must explicitly enable it
     res.json({ success: true, message: 'Repository cloned. Enable auto-sync in Settings tab.' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-// ─── Git Stash Endpoints ───
-app.post('/api/git/stash', authMiddleware, (req, res) => {
-  const { repo, message = 'WIP' } = req.body;
-  if (!repo) return res.status(400).json({ error: 'repo required' });
-  try {
-    const status = gitExec(repo, 'status --porcelain');
-    if (!status) { return res.json({ success: true, stashed: false, message: 'No changes to stash' }); }
-    gitExec(repo, `stash push -m "${message.replace(/"/g, '\\"')}"`);
-    auditLog('git_stash', req.ip, req.get('User-Agent'), { repo, message });
-    res.json({ success: true, stashed: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.post('/api/git/stash/pop', authMiddleware, (req, res) => {
-  const { repo } = req.body;
-  if (!repo) return res.status(400).json({ error: 'repo required' });
-  try {
-    gitExec(repo, 'stash pop');
-    auditLog('git_stash_pop', req.ip, req.get('User-Agent'), { repo });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.get('/api/git/stash/list', authMiddleware, (req, res) => {
-  const { repo } = req.query;
-  if (!repo) return res.status(400).json({ error: 'repo required' });
-  try {
-    const raw = gitExec(repo, 'stash list --format=%gd%x09%gs');
-    const stashes = raw ? raw.split('\n').filter(l => l).map(l => {
-      const [ref, message] = l.split('\t');
-      return { ref, message };
-    }) : [];
-    res.json({ stashes });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-// ─── Git Branch Management ───
-app.post('/api/git/branch/create', authMiddleware, (req, res) => {
-  const { repo, name } = req.body;
-  if (!repo || !name) return res.status(400).json({ error: 'repo and name required' });
-  try {
-    gitExec(repo, `checkout -b ${name}`);
-    auditLog('git_branch_create', req.ip, req.get('User-Agent'), { repo, name });
-    res.json({ success: true, branch: name });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.post('/api/git/branch/delete', authMiddleware, (req, res) => {
-  const { repo, name } = req.body;
-  if (!repo || !name) return res.status(400).json({ error: 'repo and name required' });
-  try {
-    gitExec(repo, `branch -D ${name}`);
-    auditLog('git_branch_delete', req.ip, req.get('User-Agent'), { repo, name });
-    res.json({ success: true, branch: name });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.post('/api/git/branch/checkout', authMiddleware, (req, res) => {
-  const { repo, branch } = req.body;
-  if (!repo || !branch) return res.status(400).json({ error: 'repo and branch required' });
-  try {
-    gitExec(repo, `checkout ${branch}`);
-    auditLog('git_branch_checkout', req.ip, req.get('User-Agent'), { repo, branch });
-    res.json({ success: true, branch });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.get('/api/git/branches', authMiddleware, (req, res) => {
-  const { repo } = req.query;
-  if (!repo) return res.status(400).json({ error: 'repo required' });
-  try {
-    const raw = gitExec(repo, 'branch -a');
-    const currentRaw = gitExec(repo, 'branch --show-current');
-    const current = currentRaw.trim();
-    const branches = raw.split('\n').filter(l => l).map(b => {
-      const isCurrent = b.startsWith('*');
-      const name = b.replace(/^\*?\s+/, '').trim().replace('remotes/origin/', '');
-      return { name, isCurrent, isRemote: b.includes('remotes/') };
-    }).filter(b => !b.isRemote);
-    res.json({ branches, current });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-// ─── Git Tag Management ───
-app.post('/api/git/tag/create', authMiddleware, (req, res) => {
-  const { repo, name, message = '' } = req.body;
-  if (!repo || !name) return res.status(400).json({ error: 'repo and name required' });
-  try {
-    const cmd = message ? `tag -a ${name} -m "${message.replace(/"/g, '\\"')}"` : `tag ${name}`;
-    gitExec(repo, cmd);
-    auditLog('git_tag_create', req.ip, req.get('User-Agent'), { repo, name, message });
-    res.json({ success: true, tag: name });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.delete('/api/git/tag', authMiddleware, (req, res) => {
-  const { repo, name } = req.body;
-  if (!repo || !name) return res.status(400).json({ error: 'repo and name required' });
-  try {
-    gitExec(repo, `tag -d ${name}`);
-    auditLog('git_tag_delete', req.ip, req.get('User-Agent'), { repo, name });
-    res.json({ success: true, tag: name });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.get('/api/git/tags', authMiddleware, (req, res) => {
-  const { repo, limit = 50 } = req.query;
-  if (!repo) return res.status(400).json({ error: 'repo required' });
-  try {
-    const raw = gitExec(repo, `tag -l -n${limit} --format=%(refname:short)%00%(contents:subject)`);
-    const tags = raw ? raw.split('\n').filter(l => l).map(l => {
-      const [name, message] = l.split('\0');
-      return { name, message: message || '' };
-    }) : [];
-    res.json({ tags });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-// ─── Git Merge & Conflict Resolution ───
-app.post('/api/git/merge', authMiddleware, (req, res) => {
-  const { repo, branch } = req.body;
-  if (!repo || !branch) return res.status(400).json({ error: 'repo and branch required' });
-  try {
-    gitExec(repo, `merge ${branch}`);
-    auditLog('git_merge', req.ip, req.get('User-Agent'), { repo, branch });
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.post('/api/git/merge/abort', authMiddleware, (req, res) => {
-  const { repo } = req.body;
-  if (!repo) return res.status(400).json({ error: 'repo required' });
-  try {
-    gitExec(repo, 'merge --abort');
-    res.json({ success: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
-
-app.get('/api/git/merge/status', authMiddleware, (req, res) => {
-  const { repo } = req.query;
-  if (!repo) return res.status(400).json({ error: 'repo required' });
-  try {
-    const status = gitExec(repo, 'status --porcelain');
-    const hasConflicts = status && (status.includes('UU') || status.includes('AA') || status.includes('DD'));
-    const conflictedFiles = hasConflicts
-      ? status.split('\n')
-          .filter(l => l.startsWith('UU') || l.startsWith('AA') || l.startsWith('DD'))
-          .map(l => l.substring(3).trim())
-      : [];
-    res.json({ hasConflicts, conflictedFiles });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 // ─── Socket.IO Setup ───
 const io = new Server(server, { 
   cors: { origin: '*', methods: ['GET', 'POST'] } 
+});
+
+sessionStore.setRevocationHandler?.(family => {
+  for (const socket of io.sockets.sockets.values()) {
+    if (family === null || socket.user?.family === family) socket.disconnect(true);
+  }
 });
 
 // ─── Terminal sessions via Socket.IO ───
@@ -2110,7 +1849,7 @@ const terminals = new Map();
 const pm2LogProcesses = new Map();
 
 io.use((socket, next) => {
-  const token = socket.handshake.auth.token;
+  const token = socket.handshake.auth?.token;
   if (!token) return next(new Error('No token'));
   const decoded = verifyToken(token);
   if (!decoded) return next(new Error('Invalid token'));
@@ -2118,96 +1857,39 @@ io.use((socket, next) => {
   next();
 });
 
-io.on('connection', (socket) => {
-  console.log('Socket connected:', socket.id);
-
-  // Terminal
-  socket.on('terminal:create', (data, cb) => {
-    try {
-      // os.homedir() reads $HOME, and the panel is launched with `sudo -n -E`,
-      // which *preserves* the invoking user's HOME. Running as uid 0 that
-      // yielded HOME=/home/ubuntu, so shells opened in /home/ubuntu while the
-      // file manager (which uses real paths) wrote to /root — same `~` in the
-      // prompt, two different directories. os.userInfo() reads the passwd
-      // entry for the effective uid, which is the actual home.
-      let defaultCwd;
-      try { defaultCwd = os.userInfo().homedir || os.homedir(); }
-      catch { defaultCwd = os.homedir(); }
-      const { cols = 80, rows = 24, cwd = defaultCwd } = data || {};
-      const shell = os.platform() === 'win32' ? 'powershell.exe' : 'bash';
-      // The PTY must NOT inherit the panel's own environment wholesale.
-      //
-      // Two problems with `{ ...process.env }`:
-      //  1. Secrets leak. PASSWORD and JWT_SECRET were readable from every
-      //     shell, and by anything the user ran inside one.
-      //  2. PORT collides. The panel's PORT=48292 was inherited, so a user's
-      //     `app.listen(process.env.PORT || 3000)` bound to the panel's port,
-      //     hit EADDRINUSE and exited instantly — looking like the script
-      //     "didn't run" when it was really a port conflict.
-      //
-      // Strip the panel's config and hand the shell a normal login env.
-      const shellEnv = { ...process.env };
-      for (const k of ['PASSWORD', 'JWT_SECRET', 'PORT', 'SESSION_SECRET', 'TOKEN']) {
-        delete shellEnv[k];
-      }
-      shellEnv.TERM = 'xterm-256color';
-      shellEnv.HOME = defaultCwd; // `sudo -E` preserved the invoker's HOME
-      try { shellEnv.USER = shellEnv.LOGNAME = os.userInfo().username; } catch { /* keep inherited */ }
-
-      const ptyProc = pty.spawn(shell, [], { name: 'xterm-256color', cols, rows, cwd, env: shellEnv });
-      const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      terminals.set(id, { pty: ptyProc, socketId: socket.id });
-      ptyProc.on('data', d => socket.emit('terminal:data', { terminalId: id, data: d }));
-      ptyProc.on('exit', (code) => { socket.emit('terminal:exit', { terminalId: id, code }); terminals.delete(id); });
-      if (cb) cb({ success: true, terminalId: id });
-    } catch (e) { if (cb) cb({ success: false, error: e.message }); }
+io.on('connection', socket => {
+  const { attachSocketHandlers } = require('./sockets.cjs');
+  attachSocketHandlers(socket, {
+    pty,
+    spawn: require('child_process').spawn,
+    terminals,
+    pm2LogProcesses,
+    validatePath,
+    defaultCwd: platform.USER.home,
+    userName: platform.USER.name,
+    env: process.env,
   });
-
-  socket.on('terminal:input', ({ terminalId, input }) => {
-    const t = terminals.get(terminalId);
-    if (t && t.socketId === socket.id) t.pty.write(input);
-  });
-
-  socket.on('terminal:resize', ({ terminalId, cols, rows }) => {
-    const t = terminals.get(terminalId);
-    if (t && t.socketId === socket.id) t.pty.resize(cols, rows);
-  });
-
-  socket.on('terminal:destroy', ({ terminalId }) => {
-    const t = terminals.get(terminalId);
-    if (t && t.socketId === socket.id) { t.pty.kill(); terminals.delete(terminalId); }
-  });
-
-  // Real-time stats subscription
-  socket.on('stats:subscribe', () => socket.join('stats'));
-  socket.on('stats:unsubscribe', () => socket.leave('stats'));
-
-  // PM2 live logs
-  socket.on('pm2:logs:subscribe', ({ name }) => {
-    if (pm2LogProcesses.has(name)) return;
-    try {
-      const child = require('child_process').spawn('pm2', ['logs', name, '--raw', '--lines', '50'], { stdio: ['ignore', 'pipe', 'pipe'] });
-      pm2LogProcesses.set(name, child);
-      child.stdout.on('data', d => socket.emit('pm2:logs:data', { name, data: d.toString(), stream: 'out' }));
-      child.stderr.on('data', d => socket.emit('pm2:logs:data', { name, data: d.toString(), stream: 'err' }));
-      child.on('close', () => pm2LogProcesses.delete(name));
-    } catch {}
-  });
-
-  socket.on('pm2:logs:unsubscribe', ({ name }) => {
-    const child = pm2LogProcesses.get(name);
-    if (child) { child.kill(); pm2LogProcesses.delete(name); }
-  });
-
-  socket.on('disconnect', () => {
-    // Cleanup terminals
-    for (const [id, t] of terminals) {
-      if (t.socketId === socket.id) { t.pty.kill(); terminals.delete(id); }
+  // Refresh a connected socket in place so active terminals survive access-token
+  // rotation. Only the original sign-in family may extend this connection.
+  let expiry;
+  const scheduleExpiry = () => {
+    if (expiry) clearTimeout(expiry);
+    expiry = setTimeout(() => socket.disconnect(true), Math.max(0, socket.user.exp * 1000 - Date.now()));
+    expiry.unref?.();
+  };
+  scheduleExpiry();
+  socket.on('auth:refresh', (data, callback) => {
+    const token = data && typeof data === 'object' && !Array.isArray(data) && typeof data.token === 'string' && data.token.length <= 16384 ? data.token : null;
+    const decoded = token ? verifyToken(token) : null;
+    if (!decoded || typeof socket.user.family !== 'string' || socket.user.family.length === 0 || decoded.family !== socket.user.family) {
+      if (typeof callback === 'function') callback({ ok: false, error: 'Invalid session credential' });
+      return;
     }
-    // Cleanup pm2 log streams
-    for (const [, child] of pm2LogProcesses) { child.kill(); }
-    pm2LogProcesses.clear();
+    socket.user = decoded;
+    scheduleExpiry();
+    if (typeof callback === 'function') callback({ ok: true });
   });
+  socket.on('disconnect', () => clearTimeout(expiry));
 });
 
 // Broadcast system stats every 2s
@@ -2257,7 +1939,7 @@ app.get('/health', (req, res) => {
       external: Math.round(process.memoryUsage().external / 1024 / 1024),
     },
     activeTerminals: terminals.size,
-    activeLogSubscriptions: pm2LogProcesses.size,
+    activeLogSubscriptions: [...pm2LogProcesses.values()].reduce((count, logs) => count + logs.size, 0),
     statsSubscribers: io.sockets.adapter.rooms.get('stats')?.size || 0,
   });
 });
@@ -2377,7 +2059,7 @@ app.post('/api/update/apply', authMiddleware, async (req, res) => {
     });
     res.json({ started: true, ...started });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    res.status(e.status || 500).json({ error: e.code === 'UPDATE_RUNNING' ? e.message : 'Unable to start update', code: e.code || 'UPDATE_FAILED' });
   }
 });
 

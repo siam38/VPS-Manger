@@ -86,12 +86,16 @@ export const applyUpdate = () => apiPost<{ started: boolean; pid: number }>('/ap
  * public so the browser can still tell whether the panel came back.
  */
 export async function fetchUpdateStatus(): Promise<UpdateStatus | null> {
+  const controller = new AbortController();
+  const timeout = globalThis.setTimeout(() => controller.abort(), 10000);
   try {
-    const res = await fetch('/api/update/status', { cache: 'no-store' });
+    const res = await fetch('/api/update/status', { cache: 'no-store', signal: controller.signal });
     if (!res.ok) return null;
     return await res.json();
   } catch {
-    return null; // server is mid-restart: unreachable is expected, not an error
+    return null;
+  } finally {
+    globalThis.clearTimeout(timeout);
   }
 }
 
@@ -123,14 +127,14 @@ export const clearUpdateStatus = () => apiPost<{ cleared: boolean }>('/api/updat
  */
 export function reasonLabel(r: UpdateCheck): string {
   switch (r.reason) {
-    case 'up-to-date':   return 'You are on the latest version.';
-    case 'no-releases':  return 'No releases published yet.';
-    case 'offline':      return 'This server cannot reach GitHub.';
+    case 'up-to-date':   return 'You are on the latest version';
+    case 'no-releases':  return 'No releases published yet';
+    case 'offline':      return 'This server cannot reach GitHub';
     case 'rate-limit':   return 'GitHub rate limit reached. Try again later.';
-    case 'no-base-tag':  return 'Installed version has no matching tag, so the commit list is unavailable.';
-    case 'changelog-unavailable': return 'Update found, but the commit list could not be loaded.';
-    case 'error':        return r.error || 'Update check failed.';
-    default:             return r.updateAvailable ? 'Update available.' : 'Up to date.';
+    case 'no-base-tag':  return 'Installed version has no matching tag, so the commit list is unavailable';
+    case 'changelog-unavailable': return 'Update found, but the commit list could not be loaded';
+    case 'error':        return r.error || 'Update check failed';
+    default:             return r.updateAvailable ? 'Update available' : 'Update status unavailable';
   }
 }
 

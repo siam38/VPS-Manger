@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDownToLine, ChevronDown, Eraser, Maximize2, Minimize2, Search, X,
+  ArrowDownToLine, Eraser, Maximize2, Minimize2, Search, X,
 } from 'lucide-react';
 import {
   type LogLine, type LogLevel, LEVEL_TEXT, stripAnsi,
@@ -9,6 +9,9 @@ import {
 interface Props {
   appName: string;
   lines: LogLine[];
+  error: string | null;
+  connected: boolean;
+  onRetry: () => void;
   onClear: () => void;
   onClose: () => void;
 }
@@ -40,12 +43,11 @@ const LEVELS: (LogLevel | 'all')[] = ['all', 'error', 'warn', 'info', 'debug', '
  *    eaten. It is inset by `--rail-w` (published by Layout) at `lg`, and stays
  *    full-width below that, where the rail is a fixed drawer rather than flow.
  */
-export function LogPanel({ appName, lines, onClear, onClose }: Props) {
+export function LogPanel({ appName, lines, error, connected, onRetry, onClear, onClose }: Props) {
   const [filter, setFilter] = useState('');
   const [level, setLevel] = useState<LogLevel | 'all'>('all');
   const [autoScroll, setAutoScroll] = useState(true);
   const [expanded, setExpanded] = useState(false);
-  const [levelOpen, setLevelOpen] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -81,7 +83,7 @@ export function LogPanel({ appName, lines, onClear, onClose }: Props) {
     };
   }, []);
 
-  const ROW_H = 18;
+  const ROW_H = 20;
   const OVERSCAN = 20;
 
   const onScroll = useCallback(() => {
@@ -110,13 +112,21 @@ export function LogPanel({ appName, lines, onClear, onClose }: Props) {
     if (el) el.scrollTop = el.scrollHeight;
   }, [visible, autoScroll]);
 
-  const start = Math.max(0, Math.floor(scrollTop / ROW_H) - OVERSCAN);
-  const end = Math.min(visible.length, Math.ceil((scrollTop + viewH) / ROW_H) + OVERSCAN);
+  const start = Math.min(Math.max(0, visible.length - 1), Math.max(0, Math.floor(scrollTop / ROW_H) - OVERSCAN));
+  const end = Math.min(visible.length, Math.max(start + Math.ceil(viewH / ROW_H) + OVERSCAN, Math.ceil((scrollTop + viewH) / ROW_H) + OVERSCAN));
   const slice = visible.slice(start, end);
+
+  useEffect(() => {
+    const close = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !document.querySelector('[data-panel-modal]')) onClose();
+    };
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [onClose]);
 
   return (
     <div
-      className={`fixed right-0 bottom-0 z-40 flex flex-col bg-canvas border-t border-l border-line shadow-2xl animate-slide-up
+      className={`fixed right-0 bottom-0 z-40 flex flex-col bg-canvas border-t border-l border-line
                   left-0 lg:left-[var(--rail-w,14rem)]
                   ${expanded ? 'top-0' : 'top-auto h-[55vh] md:h-[42vh]'}`}
       style={{ paddingBottom: kbInset ? 0 : undefined, bottom: kbInset }}
@@ -124,18 +134,18 @@ export function LogPanel({ appName, lines, onClear, onClose }: Props) {
       aria-label={`Logs for ${appName}`}
     >
       {/* ── Toolbar ─────────────────────────────────────────────────── */}
-      <div className="flex items-center gap-1.5 px-2 sm:px-3 h-12 border-b border-line shrink-0">
-        <span className="flex items-center gap-2 min-w-0 mr-1">
-          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" aria-hidden="true" />
-          <span className="text-body font-semibold text-ink truncate">{appName}</span>
+      <div className="flex flex-wrap items-center gap-2 px-3 py-3 border-b border-line shrink-0">
+        <span className="flex items-center gap-2 min-w-0 mr-1 max-sm:order-first max-sm:basis-[calc(100%-48px)]">
+          <span className={`w-2 h-2 rounded-full shrink-0 ${error ? "bg-warning" : connected ? "bg-accent" : "bg-subtle"}`} aria-hidden="true" />
+          <span className="text-body font-medium text-ink truncate">{appName}</span>
           <span className="text-label text-subtle font-mono tabular-nums shrink-0 max-sm:hidden">
             {visible.length}{visible.length !== lines.length && `/${lines.length}`}
           </span>
         </span>
 
-        <div className="relative flex-1 min-w-0 max-w-xs">
+        <div className="relative flex-1 min-w-24 max-w-xs">
           <Search
-            className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-subtle pointer-events-none"
+            className="absolute left-2 top-1/2 -translate-y-1/2 w-4 h-4 text-subtle pointer-events-none"
             aria-hidden="true"
           />
           <input
@@ -143,48 +153,17 @@ export function LogPanel({ appName, lines, onClear, onClose }: Props) {
             onChange={e => setFilter(e.target.value)}
             placeholder="Filter"
             aria-label="Filter log lines"
-            className="field !h-8 !pl-7 !text-meta max-md:!h-10"
+            className="field !h-8 !pl-8 !text-meta max-md:!h-10"
           />
         </div>
 
-        {/* Level filter. A native <select> here inherited the browser's own
-            dropdown chrome and looked pasted in from another app. */}
-        <div className="relative shrink-0">
-          <button
-            onClick={() => setLevelOpen(o => !o)}
-            className="btn btn-sm btn-quiet max-md:!h-10"
-            aria-expanded={levelOpen}
-            aria-haspopup="menu"
-          >
-            <span className={level === 'all' ? '' : LEVEL_TEXT[level]}>
-              {level === 'all' ? 'All' : level}
-            </span>
-            <ChevronDown className="w-3 h-3 opacity-60" aria-hidden="true" />
-          </button>
-          {levelOpen && (
-            <>
-              <button
-                className="fixed inset-0 z-10 cursor-default"
-                onClick={() => setLevelOpen(false)}
-                aria-label="Close level filter"
-                tabIndex={-1}
-              />
-              <div className="absolute right-0 bottom-10 z-20 w-32 card shadow-2xl py-1" role="menu">
-                {LEVELS.map(l => (
-                  <button
-                    key={l}
-                    onClick={() => { setLevel(l); setLevelOpen(false); }}
-                    className={`w-full text-left px-3 py-1.5 text-meta hover:bg-raised transition-colors
-                                ${l === level ? 'text-accent' : l === 'all' ? 'text-ink' : LEVEL_TEXT[l as LogLevel]}`}
-                    role="menuitem"
-                  >
-                    {l === 'all' ? 'All levels' : l}
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
+        <label className="shrink-0">
+          <span className="sr-only">Log level</span>
+          <select value={level} onChange={event => setLevel(event.target.value as LogLevel | 'all')}
+            className="field !h-8 !w-auto !py-0 !text-label max-md:!h-10">
+            {LEVELS.map(item => <option key={item} value={item}>{item === 'all' ? 'All levels' : item}</option>)}
+          </select>
+        </label>
 
         <button
           onClick={() => {
@@ -215,16 +194,18 @@ export function LogPanel({ appName, lines, onClear, onClose }: Props) {
             : <Maximize2 className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />}
         </button>
 
-        <button onClick={onClose} className="btn-icon !w-8 !h-8 max-md:!w-10 max-md:!h-10" aria-label="Close logs">
+        <button onClick={onClose} className="btn-icon !w-8 !h-8 max-md:!w-10 max-md:!h-10 max-sm:order-first" aria-label="Close logs">
           <X className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />
         </button>
       </div>
+
+      {error && <div role="alert" className="flex items-center gap-3 border-b border-line p-3"><p className="min-w-0 flex-1 text-body text-warning">{error}</p><button onClick={onRetry} className="btn btn-sm btn-quiet">Retry stream</button></div>}
 
       {/* ── Stream ──────────────────────────────────────────────────── */}
       <div
         ref={scrollRef}
         onScroll={onScroll}
-        className="flex-1 overflow-y-auto overflow-x-hidden bg-[#050a0a] font-mono text-[11px] leading-[18px]"
+        className="flex-1 overflow-y-auto overflow-x-hidden bg-canvas font-mono text-label leading-5"
         tabIndex={0}
         role="log"
         aria-live="polite"
@@ -232,7 +213,7 @@ export function LogPanel({ appName, lines, onClear, onClose }: Props) {
         {visible.length === 0 ? (
           <div className="flex items-center justify-center h-full text-meta text-subtle px-6 text-center">
             {lines.length === 0
-              ? 'Waiting for output — this app has not logged anything since you opened it.'
+              ? error ? 'Log stream unavailable. Retry to receive new output.' : connected ? 'Waiting for new log output' : 'Connecting to the log stream…'
               : 'No lines match the current filter.'}
           </div>
         ) : (
@@ -248,7 +229,7 @@ export function LogPanel({ appName, lines, onClear, onClose }: Props) {
                   }`}
                   style={{ height: ROW_H }}
                 >
-                  <span className="text-subtle/60 select-none shrink-0 tabular-nums">{line.timestamp}</span>
+                  <span className="text-subtle select-none shrink-0 tabular-nums">{line.timestamp}</span>
                   <span className={`truncate min-w-0 ${LEVEL_TEXT[line.level]}`}>{stripAnsi(line.text)}</span>
                 </div>
               ))}

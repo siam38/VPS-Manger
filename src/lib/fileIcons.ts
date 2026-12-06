@@ -6,20 +6,7 @@ import {
   ScrollText, Shield, Sigma, Table2, Type, Workflow,
 } from 'lucide-react';
 
-/**
- * File icon + colour system, VS Code style.
- *
- * The old map collapsed most of the language ecosystem into a single
- * `FileCode` glyph: .js, .ts, .py, .go, .rs, .css and .vue were literally the
- * same icon, so a directory listing gave you no scanning signal at all. Here
- * every meaningful family gets a distinct glyph *and* a distinct hue, matched
- * to the colours people already associate with each language (JS yellow,
- * TS blue, Go cyan, Rust orange, Python blue/green, and so on).
- *
- * Rule kept from the design pass: folders use the accent, everything else uses
- * its own hue at a muted weight so the list still reads as one surface.
- */
-
+/** Distinct glyphs identify file families; neutral ink keeps listings quiet. */
 export interface IconSpec {
   Icon: any;
   /** Tailwind text colour class. */
@@ -27,43 +14,43 @@ export interface IconSpec {
 }
 
 const C = {
-  js: 'text-[#e8c34a]',
-  ts: 'text-[#4a9eea]',
-  json: 'text-[#e8c34a]',
-  html: 'text-[#e8873c]',
-  css: 'text-[#4a9eea]',
-  sass: 'text-[#e07ba8]',
-  py: 'text-[#5aa9dc]',
-  rb: 'text-[#e0555a]',
-  go: 'text-[#4fc4d6]',
-  rs: 'text-[#e8894a]',
-  java: 'text-[#e0703c]',
-  php: 'text-[#8b8fd4]',
-  c: 'text-[#6f9fd8]',
-  cs: 'text-[#8b5fc4]',
-  swift: 'text-[#e8724a]',
-  shell: 'text-[#6cc98a]',
-  md: 'text-[#7da3c9]',
-  yaml: 'text-[#d47ba8]',
-  xml: 'text-[#8fbf7f]',
-  sql: 'text-[#5fb8d0]',
-  img: 'text-[#c58fd8]',
-  video: 'text-[#d4708c]',
-  audio: 'text-[#6fc99a]',
-  archive: 'text-[#d8a85f]',
-  pdf: 'text-[#e0625a]',
-  doc: 'text-[#5a8fd0]',
-  sheet: 'text-[#5aab72]',
-  lock: 'text-[#c9705f]',
-  key: 'text-[#d8b45f]',
-  git: 'text-[#e8734a]',
-  docker: 'text-[#5a9fe0]',
-  config: 'text-[#9aa8a5]',
-  text: 'text-[#8fa3a0]',
-  binary: 'text-[#7d8f8c]',
-  vue: 'text-[#5fc48f]',
-  react: 'text-[#5fc4dc]',
-  neutral: 'text-muted/70',
+  js: 'text-muted',
+  ts: 'text-muted',
+  json: 'text-muted',
+  html: 'text-muted',
+  css: 'text-muted',
+  sass: 'text-muted',
+  py: 'text-muted',
+  rb: 'text-muted',
+  go: 'text-muted',
+  rs: 'text-muted',
+  java: 'text-muted',
+  php: 'text-muted',
+  c: 'text-muted',
+  cs: 'text-muted',
+  swift: 'text-muted',
+  shell: 'text-muted',
+  md: 'text-muted',
+  yaml: 'text-muted',
+  xml: 'text-muted',
+  sql: 'text-muted',
+  img: 'text-muted',
+  video: 'text-muted',
+  audio: 'text-muted',
+  archive: 'text-muted',
+  pdf: 'text-muted',
+  doc: 'text-muted',
+  sheet: 'text-muted',
+  lock: 'text-muted',
+  key: 'text-muted',
+  git: 'text-muted',
+  docker: 'text-muted',
+  config: 'text-muted',
+  text: 'text-muted',
+  binary: 'text-muted',
+  vue: 'text-muted',
+  react: 'text-muted',
+  neutral: 'text-muted',
 };
 
 const EXT: Record<string, IconSpec> = {
@@ -306,7 +293,7 @@ const NAME: Record<string, IconSpec> = {
 const DIR_NAME: Record<string, IconSpec> = {
   '.git': { Icon: FolderGit2, color: C.git },
   '.ssh': { Icon: FolderLock, color: C.key },
-  '.openclaw': { Icon: FolderLock, color: 'text-accent' },
+  '.openclaw': { Icon: FolderLock, color: 'text-muted' },
   node_modules: { Icon: Folder, color: C.neutral },
   '.cache': { Icon: Folder, color: C.neutral },
   dist: { Icon: Folder, color: C.neutral },
@@ -315,7 +302,7 @@ const DIR_NAME: Record<string, IconSpec> = {
 };
 
 const DEFAULT_FILE: IconSpec = { Icon: FileWarning, color: C.neutral };
-const DEFAULT_DIR: IconSpec = { Icon: Folder, color: 'text-accent' };
+const DEFAULT_DIR: IconSpec = { Icon: Folder, color: 'text-muted' };
 
 export function fileIcon(name: string, isDirectory: boolean): IconSpec {
   const lower = name.toLowerCase();

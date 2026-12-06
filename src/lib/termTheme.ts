@@ -10,34 +10,32 @@
  * (background, cursor, selection) is tuned to the panel.
  */
 
-export const TERM_BG = '#070d0d'; // canvas
+export const TERM_BG = '#101113';
 
 export const termTheme = {
   background: TERM_BG,
-  foreground: '#e8f2f0', // ink
-  cursor: '#14b8a6', // accent — interaction colour, correct usage
+  foreground: '#edf0f2',
+  cursor: '#5ee0b5',
   cursorAccent: TERM_BG,
-  selectionBackground: 'rgba(20,184,166,0.28)',
-  selectionForeground: '#f0fdfa',
-  selectionInactiveBackground: 'rgba(125,161,156,0.18)',
-
-  black: '#0d1917',
-  red: '#ef4444',
-  green: '#22c55e',
-  yellow: '#f59e0b',
-  blue: '#06b6d4',
-  magenta: '#a855f7',
-  cyan: '#14b8a6',
-  white: '#d6e7e5',
-
-  brightBlack: '#5a7f7b', // was #3d5955 — unreadable for dimmed output
-  brightRed: '#f87171',
-  brightGreen: '#4ade80',
-  brightYellow: '#fbbf24',
-  brightBlue: '#22d3ee',
-  brightMagenta: '#c084fc',
-  brightCyan: '#2dd4bf',
-  brightWhite: '#f0fdfa',
+  selectionBackground: 'rgba(94,224,181,0.22)',
+  selectionForeground: '#edf0f2',
+  selectionInactiveBackground: 'rgba(166,173,181,0.18)',
+  black: '#17191b',
+  red: '#e58b8b',
+  green: '#8bc59c',
+  yellow: '#d6bd83',
+  blue: '#8cafd6',
+  magenta: '#bd9ecf',
+  cyan: '#89c6c6',
+  white: '#c7cdd3',
+  brightBlack: '#8b949e',
+  brightRed: '#f2a0a0',
+  brightGreen: '#a1d9b0',
+  brightYellow: '#e5ce9a',
+  brightBlue: '#a7c6e9',
+  brightMagenta: '#d0b4df',
+  brightCyan: '#a2dbdb',
+  brightWhite: '#edf0f2',
 };
 
 /** Font size bounds. Persisted per-user, not hardcoded at 14 like before. */

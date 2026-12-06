@@ -1,13 +1,17 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   AlertTriangle, CheckCircle2, HardDriveDownload, Info, Loader2, Power, Save, X,
 } from 'lucide-react';
+import Modal from '../Modal';
 import { apiPost } from '../../lib/api';
 import { useToast } from '../../lib/toast';
 import { type BootStatus, formatWhen } from '../../lib/pm2';
 
 interface Props {
   boot: BootStatus | null;
+  loading: boolean;
+  error: string | null;
+  onRetry: () => void;
   apps: string[];
   onClose: () => void;
   onChanged: () => void;
@@ -31,43 +35,52 @@ interface Props {
  * Both 1 and 2 must be true or nothing comes back. The panel now says which
  * one is missing instead of showing a green checkmark and hoping.
  */
-export function BootPanel({ boot, apps, onClose, onChanged }: Props) {
+export function BootPanel({ boot, loading, error, onRetry, apps, onClose, onChanged }: Props) {
   const toast = useToast();
   const [busy, setBusy] = useState('');
+  const actionLock = useRef(false);
 
   const setBoot = async (enabled: boolean) => {
+    if (actionLock.current) return;
+    actionLock.current = true;
     setBusy(enabled ? 'enable' : 'disable');
     try {
       await apiPost('/api/pm2/boot-config', { enabled });
       toast.success({
         title: enabled ? 'Boot start enabled' : 'Boot start disabled',
         description: enabled
-          ? 'PM2 will restore the saved process list at boot.'
+          ? 'PM2 will start at boot. Save the process list to choose which apps are restored.'
           : 'PM2 will no longer start automatically.',
       });
       onChanged();
     } catch (e: any) {
       toast.error({ title: 'Could not change boot configuration', description: e.message });
     }
+    actionLock.current = false;
     setBusy('');
   };
 
   const save = async () => {
+    if (actionLock.current) return;
+    actionLock.current = true;
     setBusy('save');
     try {
       await apiPost('/api/pm2/save', {});
       toast.success({
         title: 'Process list saved',
-        description: 'These apps will be restored at boot.',
+        description: boot?.daemonAtBoot ? 'PM2 can restore this list when the server starts.' : 'Enable PM2 boot start to restore this list after a reboot.',
       });
       onChanged();
     } catch (e: any) {
       toast.error({ title: 'Save failed', description: e.message });
     }
+    actionLock.current = false;
     setBusy('');
   };
 
   const resurrect = async () => {
+    if (actionLock.current) return;
+    actionLock.current = true;
     setBusy('resurrect');
     try {
       await apiPost('/api/pm2/resurrect', {});
@@ -76,6 +89,7 @@ export function BootPanel({ boot, apps, onClose, onChanged }: Props) {
     } catch (e: any) {
       toast.error({ title: 'Restore failed', description: e.message });
     }
+    actionLock.current = false;
     setBusy('');
   };
 
@@ -85,45 +99,28 @@ export function BootPanel({ boot, apps, onClose, onChanged }: Props) {
   const ready = !!boot?.daemonAtBoot && !!boot?.dumpExists && unsaved.length === 0;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm p-0 sm:p-4">
-      <div className="bg-canvas border border-line w-full sm:max-w-lg max-h-[92vh] sm:max-h-[85vh]
-                      rounded-t-modal sm:rounded-modal overflow-hidden flex flex-col shadow-2xl animate-slide-up">
-
-        <div className="flex items-center justify-between px-4 sm:px-5 h-14 border-b border-line shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Power className="w-4 h-4 text-muted shrink-0" strokeWidth={1.5} aria-hidden="true" />
-            <div className="min-w-0">
-              <h3 className="text-body font-semibold text-ink">Start on boot</h3>
-              <p className="text-label text-subtle truncate">
-                Restore these apps after a reboot
-              </p>
+    <Modal title="Start on boot" description="Restore the saved process list after a reboot" onClose={() => { if (!actionLock.current) onClose(); }} className="max-w-lg">
+        <div className="flex-1 overflow-auto px-6 pb-6 space-y-4">
+          {error && <div role="alert" className="rounded-card border border-danger/25 bg-danger/5 p-4 space-y-3"><p className="text-body text-danger">Could not load boot status</p><p className="text-body text-muted">{error}{boot ? ". Showing the last received status." : ""}</p><button onClick={onRetry} disabled={loading} className="btn btn-quiet">Retry</button></div>}
+          {!boot && loading ? (
+            <div className="flex items-center justify-center py-12">
+              <Loader2 className="w-4 h-4 text-accent animate-spin" aria-hidden="true" />
             </div>
-          </div>
-          <button onClick={onClose} className="btn-icon !w-9 !h-9" aria-label="Close">
-            <X className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-auto p-4 sm:p-5 space-y-4">
-          {!boot ? (
-            <div className="flex items-center justify-center py-10">
-              <Loader2 className="w-5 h-5 text-accent animate-spin" aria-hidden="true" />
-            </div>
-          ) : (
+          ) : boot ? (
             <>
               {/* Overall verdict, in plain words rather than a checkmark. */}
-              <div className={`rounded-card border p-3.5 ${
-                ready ? 'border-emerald-400/25 bg-emerald-400/5' : 'border-amber-400/25 bg-amber-400/5'
+              <div className={`rounded-card border p-4 ${
+                ready ? 'border-accent/25 bg-accent/5' : 'border-warning/25 bg-warning/5'
               }`}>
-                <div className="flex items-start gap-2.5">
+                <div className="flex items-start gap-3">
                   {ready
-                    ? <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" strokeWidth={1.5} aria-hidden="true" />
-                    : <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" strokeWidth={1.5} aria-hidden="true" />}
+                    ? <CheckCircle2 className="w-4 h-4 text-accent shrink-0 mt-1" strokeWidth={1.5} aria-hidden="true" />
+                    : <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-1" strokeWidth={1.5} aria-hidden="true" />}
                   <div className="min-w-0">
-                    <p className={`text-body font-medium ${ready ? 'text-emerald-300' : 'text-amber-300'}`}>
+                    <p className={`text-body font-medium ${ready ? 'text-accent' : 'text-warning'}`}>
                       {ready
                         ? 'Your apps will come back after a reboot'
-                        : 'Your apps will NOT all come back after a reboot'}
+                        : 'Some apps will not restart after a reboot'}
                     </p>
                     {!ready && (
                       <p className="text-meta text-muted mt-1">
@@ -152,12 +149,12 @@ export function BootPanel({ boot, apps, onClose, onChanged }: Props) {
                 {boot.canConfigure ? (
                   <button
                     onClick={() => setBoot(!boot.daemonAtBoot)}
-                    disabled={!!busy}
+                    disabled={!!busy || loading || !!error}
                     className={`btn btn-sm ${boot.daemonAtBoot ? 'btn-quiet' : 'btn-primary'}`}
                   >
                     {busy === 'enable' || busy === 'disable'
-                      ? <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                      : <Power className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />}
+                      ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      : <Power className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />}
                     {boot.daemonAtBoot ? 'Disable' : 'Enable'}
                   </button>
                 ) : (
@@ -176,18 +173,18 @@ export function BootPanel({ boot, apps, onClose, onChanged }: Props) {
                     : 'Never saved. A reboot would restore nothing.'
                 }
               >
-                <button onClick={save} disabled={!!busy} className="btn btn-sm btn-primary">
+                <button onClick={save} disabled={!!busy || loading || !!error} className="btn btn-sm btn-primary">
                   {busy === 'save'
-                    ? <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                    : <Save className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />}
+                    ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                    : <Save className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />}
                   Save now
                 </button>
               </Section>
 
               {unsaved.length > 0 && (
                 <div className="rounded-card border border-line bg-surface p-3">
-                  <p className="eyebrow mb-1.5">Running but not saved</p>
-                  <div className="flex flex-wrap gap-1.5">
+                  <p className="eyebrow mb-2">Running but not saved</p>
+                  <div className="flex flex-wrap gap-2">
                     {unsaved.map(n => (
                       <span key={n} className="pill pill-warn font-mono">{n}</span>
                     ))}
@@ -201,16 +198,16 @@ export function BootPanel({ boot, apps, onClose, onChanged }: Props) {
 
               {boot.savedApps.length > 0 && (
                 <div className="rounded-card border border-line bg-surface p-3">
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <div className="flex items-center justify-between gap-2 mb-2">
                     <p className="eyebrow">Saved list</p>
-                    <button onClick={resurrect} disabled={!!busy} className="btn btn-sm btn-quiet">
+                    <button onClick={resurrect} disabled={!!busy || loading || !!error} className="btn btn-sm btn-quiet">
                       {busy === 'resurrect'
-                        ? <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                        : <HardDriveDownload className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />}
+                        ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                        : <HardDriveDownload className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />}
                       Restore now
                     </button>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="flex flex-wrap gap-2">
                     {boot.savedApps.map(n => (
                       <span key={n} className="pill pill-neutral font-mono">{n}</span>
                     ))}
@@ -221,8 +218,8 @@ export function BootPanel({ boot, apps, onClose, onChanged }: Props) {
               {/* Host reality. This is where we refuse to pretend. */}
               {boot.warnings.length > 0 && (
                 <div className="rounded-card border border-line bg-surface p-3 space-y-2">
-                  <p className="eyebrow flex items-center gap-1.5">
-                    <Info className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />
+                  <p className="eyebrow flex items-center gap-2">
+                    <Info className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />
                     About this host
                   </p>
                   {boot.warnings.map((w, i) => (
@@ -238,10 +235,9 @@ export function BootPanel({ boot, apps, onClose, onChanged }: Props) {
                 {boot.pm2HomeMismatch && <Row k="Expected" v={boot.expectedPm2Home} warn />}
               </dl>
             </>
-          )}
+          ) : null}
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -251,19 +247,19 @@ function Section({
   n: number; title: string; done: boolean; detail: string; children: React.ReactNode;
 }) {
   return (
-    <div className="rounded-card border border-line bg-surface p-3.5">
+    <div className="rounded-card border border-line bg-surface p-4">
       <div className="flex items-start gap-3">
         <span
-          className={`shrink-0 w-5 h-5 rounded-full grid place-items-center text-label font-semibold ${
-            done ? 'bg-emerald-400/15 text-emerald-400' : 'bg-raised text-subtle'
+          className={`shrink-0 w-4 h-4 rounded-full grid place-items-center text-label font-medium ${
+            done ? 'bg-accent/15 text-accent' : 'bg-raised text-subtle'
           }`}
           aria-hidden="true"
         >
-          {done ? '✓' : n}
+          {done ? <CheckCircle2 size={16} strokeWidth={1.5} aria-hidden="true" /> : n}
         </span>
         <div className="min-w-0 flex-1">
           <p className="text-body font-medium text-ink">{title}</p>
-          <p className="text-meta text-muted mt-0.5">{detail}</p>
+          <p className="text-meta text-muted mt-1">{detail}</p>
         </div>
         <div className="shrink-0">{children}</div>
       </div>
@@ -275,7 +271,7 @@ function Row({ k, v, warn }: { k: string; v: string; warn?: boolean }) {
   return (
     <div className="flex items-center justify-between gap-3 px-3 h-10">
       <dt className="text-meta text-muted shrink-0">{k}</dt>
-      <dd className={`text-meta font-mono truncate ${warn ? 'text-amber-400' : 'text-ink'}`}>{v}</dd>
+      <dd className={`text-meta font-mono truncate ${warn ? 'text-warning' : 'text-ink'}`}>{v}</dd>
     </div>
   );
 }

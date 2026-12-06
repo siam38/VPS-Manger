@@ -60,9 +60,9 @@ export const AppRow = memo(function AppRow({
       <div className="flex items-stretch">
         {/* Status rail. Reads structurally at a glance without spending a
             saturated fill on the whole card. */}
-        <span className={`w-[3px] shrink-0 ${TONE_DOT[tone]}`} aria-hidden="true" />
+        <span className={`w-1 shrink-0 ${TONE_DOT[tone]}`} aria-hidden="true" />
 
-        <div className="flex-1 min-w-0 p-3 sm:p-3.5">
+        <div className="flex-1 min-w-0 p-4">
           {/* ── Identity ────────────────────────────────────────────── */}
           <div className="flex items-start gap-2">
             <button
@@ -71,16 +71,16 @@ export const AppRow = memo(function AppRow({
               aria-label={`Details for ${app.name}`}
             >
               <span className="flex items-center gap-2 min-w-0">
-                <span className="text-title font-semibold text-ink truncate group-hover/name:text-accent transition-colors">
+                <span className="text-base font-medium text-ink truncate group-hover/name:text-accent transition-colors">
                   {app.name}
                 </span>
                 <ChevronRight
-                  className="w-3.5 h-3.5 text-subtle shrink-0 opacity-0 group-hover/name:opacity-100 transition-opacity"
+                  className="w-4 h-4 text-subtle shrink-0 opacity-0 group-hover/name:opacity-100 transition-opacity"
                   aria-hidden="true"
                 />
               </span>
-              <span className="flex items-center gap-1.5 mt-0.5 flex-wrap">
-                <span className={`text-label font-medium uppercase ${TONE_TEXT[tone]}`}>
+              <span className="flex items-center gap-2 mt-1 flex-wrap">
+                <span className={`text-label font-medium ${TONE_TEXT[tone]}`}>
                   {status}
                 </span>
                 <span className="text-subtle text-label">·</span>
@@ -91,7 +91,7 @@ export const AppRow = memo(function AppRow({
               {/* Path belongs with the name it identifies. It sat bottom-right
                   of the card before, on a different baseline, reading as if it
                   labelled the Stop button. */}
-              <span className="block text-label text-subtle font-mono truncate mt-0.5">
+              <span className="block text-label text-subtle font-mono truncate mt-1">
                 {app.pm2_env.pm_exec_path}
               </span>
             </button>
@@ -131,13 +131,13 @@ export const AppRow = memo(function AppRow({
               <button
                 onClick={() => onAction(online ? 'stop' : 'start')}
                 disabled={!!busy}
-                className={`btn btn-sm ${online ? 'btn-danger-solid' : 'btn-primary'} max-md:!h-10`}
+                className={`btn btn-sm ${online ? 'btn-quiet' : 'btn-primary'} max-md:!h-10`}
               >
                 {busy === 'stop' || busy === 'start'
-                  ? <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                   : online
-                    ? <Square className="w-3.5 h-3.5 fill-current" strokeWidth={0} aria-hidden="true" />
-                    : <Play className="w-3.5 h-3.5 fill-current" strokeWidth={0} aria-hidden="true" />}
+                    ? <Square className="w-4 h-4 " strokeWidth={1.5} aria-hidden="true" />
+                    : <Play className="w-4 h-4 " strokeWidth={1.5} aria-hidden="true" />}
                 <span>{online ? 'Stop' : 'Start'}</span>
               </button>
             </div>
@@ -150,14 +150,14 @@ export const AppRow = memo(function AppRow({
               the list without reading each row individually. */}
           {/* Two columns on phones. Four 85px columns pushed `RESTARTS` into
               the card edge and made every value unreadable. */}
-          <dl className="grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-1.5 max-w-md mt-2.5 text-meta">
+          <dl className="grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-2 max-w-md mt-4 text-meta">
             {/* A stopped process has no CPU share and no resident memory — the
                 same class of meaningless-for-stopped metric as uptime. */}
-            <Metric label="cpu" value={online ? `${cpu.toFixed(1)}%` : '—'} tone={online ? cTone : 'idle'} />
-            <Metric label="mem" value={online ? formatBytes(mem) : '—'} />
-            <Metric label="up" value={formatUptime(app.pm2_env.pm_uptime, status)} />
+            <Metric label="CPU" value={online ? `${cpu.toFixed(1)}%` : '—'} tone={online ? cTone : 'idle'} />
+            <Metric label="Memory" value={online ? formatBytes(mem) : '—'} />
+            <Metric label="Uptime" value={formatUptime(app.pm2_env.pm_uptime, status)} />
             <Metric
-              label="restarts"
+              label="Restarts"
               value={String(restarts)}
               tone={restarts >= 15 ? 'danger' : restarts >= 5 ? 'warn' : 'idle'}
             />
@@ -166,12 +166,12 @@ export const AppRow = memo(function AppRow({
           {/* Boot warning only when it is specific to THIS app — i.e. running
               but missing from the saved list. Host-level breakage is stated
               once in the page banner instead of on every card. */}
-          {!bootInfo.onBoot && !hostBootBroken && (
-            <p className="text-label text-amber-400/80 mt-1.5">{bootInfo.reason}</p>
+          {bootInfo.onBoot === false && !hostBootBroken && (
+            <p className="text-label text-warning/80 mt-2">{bootInfo.reason}</p>
           )}
 
           {looping && (
-            <p className="text-label text-amber-400/90 mt-1.5">
+            <p className="text-label text-warning/90 mt-2">
               Restarted {restarts} times — check the logs, this app may be crash-looping.
             </p>
           )}
@@ -183,9 +183,9 @@ export const AppRow = memo(function AppRow({
 
 const METRIC_TONE: Record<string, string> = {
   idle: 'text-muted',
-  ok: 'text-emerald-400',
-  warn: 'text-amber-400',
-  danger: 'text-red-400',
+  ok: 'text-accent',
+  warn: 'text-warning',
+  danger: 'text-danger',
 };
 
 function Metric({ label, value, tone = 'idle' }: { label: string; value: string; tone?: string }) {
@@ -193,7 +193,7 @@ function Metric({ label, value, tone = 'idle' }: { label: string; value: string;
     <div className="min-w-0">
       {/* Label recedes, value leads. Both were the same size and near-same
           colour before, so `MEM` read as loudly as `56.3 MB`. */}
-      <dt className="text-label text-subtle uppercase">{label}</dt>
+      <dt className="text-label text-subtle">{label}</dt>
       <dd className={`font-mono tabular-nums truncate ${METRIC_TONE[tone]}`}>{value}</dd>
     </div>
   );

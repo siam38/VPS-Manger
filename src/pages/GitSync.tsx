@@ -1,1067 +1,577 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Activity, AlertTriangle, Archive, ArchiveRestore, ArrowLeft, ArrowRight, Copy, Download, Eye, FolderGit2, GitBranch, GitBranchPlus, GitCommitHorizontal, Github, Loader2, Power, RefreshCw, Save, Settings, Tag, Trash2, Undo2, Unlink, Upload, Wifi } from 'lucide-react';
+import Modal from '../components/Modal';
+import SetupWizard from '../components/git-sync/SetupWizard';
+import { copyPublicKey, defaultSync, errorMessage, gitApi, gitPost, type Branch, type Commit, type FileChange, type GHStatus, type GitTag, type Repo, type SyncConf, type SyncStatus } from '../components/git-sync/model';
+import { apiGet, apiPost } from '../lib/api';
 import { useToast } from '../lib/toast';
-import { GitBranch, RefreshCw, Download, Upload, Eye, Undo2, Save, GitCommitHorizontal, Activity, FolderGit2, X, Key, User, Mail, Wifi, WifiOff, ExternalLink, Copy, CheckCircle, XCircle, Settings, Unlink, ArrowRight, Github, Loader2, ShieldCheck, AlertTriangle, Archive, ArchiveRestore, GitCompare, DownloadCloud, Info, GitBranchPlus, Tag, Trash2 } from 'lucide-react';
+import { useNavigationGuard } from '../lib/navigation';
 
-import { api as authedApi } from '../lib/api';
-
-// Routed through lib/api so git calls get the same silent token refresh and
-// 401 replay as everything else. This used to read localStorage directly,
-// which meant a long sync could still die on an expired token.
-const api = async (endpoint: string, options: RequestInit = {}) => {
-  try {
-    return await authedApi(`/api/git${endpoint}`, options);
-  } catch (e: any) {
-    return { success: false, error: e?.message || 'Request failed' };
-  }
-};
-
-interface Repo { path: string; branch: string; remote: string; }
-interface FileChange { status: string; file: string; }
-interface Commit { hash: string; message: string; author: string; time: string; }
-interface SyncConf { enabled: boolean; intervalSeconds: number; autoPush: boolean; autoPull: boolean; autoResolveConflicts: boolean; commitMessage: string; pm2App?: string; }
-interface GHStatus {
-  configured: boolean;
-  gitUser: { name: string | null; email: string | null };
-  sshKey: { exists: boolean; type: string | null; publicKey: string | null };
-  github: { connected: boolean; username: string | null };
-}
-
-const defaultSync: SyncConf = { enabled: false, intervalSeconds: 30, autoPush: true, autoPull: true, autoResolveConflicts: true, commitMessage: 'auto-sync: {timestamp}', pm2App: '' };
+type Resource = 'info' | 'status' | 'log' | 'branches' | 'tags' | 'sync';
+type RepoErrors = Partial<Record<Resource, string>>;
+interface RepoInfo { branch: string; remotes: { name: string; url: string }[]; lastCommit?: Commit }
+interface RepoStatus { files: FileChange[]; ahead: number; behind: number }
+const tabs = [
+  { key: 'changes', label: 'Changes' }, { key: 'log', label: 'History' },
+  { key: 'branches', label: 'Branches' }, { key: 'tags', label: 'Tags' }, { key: 'sync', label: 'Auto-sync' },
+] as const;
+type Tab = typeof tabs[number]['key'];
+const resourceNames: Record<Resource, string> = { info: 'Repository details', status: 'Working tree', log: 'History', branches: 'Branches', tags: 'Tags', sync: 'Sync settings' };
+const repoName = (path: string) => path.split('/').filter(Boolean).pop() || path;
 
 export default function GitSync() {
-  const notify = useToast();
-  // GitHub setup state
+  const toast = useToast();
   const [ghStatus, setGhStatus] = useState<GHStatus | null>(null);
   const [ghLoading, setGhLoading] = useState(true);
-  const [setupStep, setSetupStep] = useState(1);
+  const [ghError, setGhError] = useState<string | null>(null);
+  const ghRequest = useRef(0);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [setupName, setSetupName] = useState('');
   const [setupEmail, setSetupEmail] = useState('');
-  const [sshPublicKey, setSshPublicKey] = useState('');
-  const [testResult, setTestResult] = useState<{ connected: boolean; username?: string; error?: string } | null>(null);
-  const [setupBusy, setSetupBusy] = useState(false);
-  const [accessMode, setAccessMode] = useState<'full' | 'deploy'>('full');
-  const [deployRepo, setDeployRepo] = useState(''); // e.g. "username/repo"
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [cloneUrl, setCloneUrl] = useState('');
   const [clonePath, setClonePath] = useState('');
-  const [cloneBusy, setCloneBusy] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
 
-  // Git repo state
   const [repos, setRepos] = useState<Repo[]>([]);
+  const [reposLoading, setReposLoading] = useState(true);
+  const [reposError, setReposError] = useState<string | null>(null);
+  const reposRequest = useRef(0);
   const [selected, setSelected] = useState<string | null>(null);
+  const selectedRef = useRef<string | null>(null);
+  const selection = useRef(0);
+  const repositoryController = useRef<AbortController | null>(null);
+  const statusRequest = useRef(0);
+  const diffRequest = useRef(0);
+  const [repoLoading, setRepoLoading] = useState(false);
+  const [repoErrors, setRepoErrors] = useState<RepoErrors>({});
   const [branch, setBranch] = useState('');
-  const [branches, setBranches] = useState<Array<{ name: string; isCurrent: boolean; isRemote: boolean }>>([]);
+  const [branches, setBranches] = useState<Branch[]>([]);
   const [remoteUrl, setRemoteUrl] = useState('');
-  const [lastCommit, setLastCommit] = useState<any>(null);
+  const [lastCommit, setLastCommit] = useState<Commit | null>(null);
   const [changes, setChanges] = useState<FileChange[]>([]);
   const [ahead, setAhead] = useState(0);
   const [behind, setBehind] = useState(0);
+  const [statusKnown, setStatusKnown] = useState(false);
   const [commits, setCommits] = useState<Commit[]>([]);
+  const [tags, setTags] = useState<GitTag[]>([]);
+  const [tab, setTab] = useState<Tab>('changes');
   const [commitMsg, setCommitMsg] = useState('');
-  const [tab, setTab] = useState<'changes' | 'log' | 'branches' | 'tags' | 'sync'>('changes');
-  const [tags, setTags] = useState<Array<{ name: string; message: string }>>([]);
+  const [syncConf, setSyncConf] = useState<SyncConf>({ ...defaultSync });
+  const [syncDirty, setSyncDirty] = useState(false);
+  useNavigationGuard(syncDirty, {
+    title: 'Leave unsaved sync settings?',
+    description: 'The changes to these sync settings have not been saved.',
+    confirmLabel: 'Leave settings',
+  });
+  useEffect(() => {
+    if (!syncDirty) return;
+    const beforeUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => window.removeEventListener('beforeunload', beforeUnload);
+  }, [syncDirty]);
+  const [syncConfigs, setSyncConfigs] = useState<Record<string, SyncConf>>({});
+  const [configsError, setConfigsError] = useState<string | null>(null);
+  const [configsLoaded, setConfigsLoaded] = useState(false);
+  const configRequest = useRef(0);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [syncStatusError, setSyncStatusError] = useState<string | null>(null);
+  const syncStatusRequest = useRef(0);
+  const [pm2Apps, setPm2Apps] = useState<string[]>([]);
+  const [pm2Error, setPm2Error] = useState<string | null>(null);
+  const [busy, setBusy] = useState('');
+  const actionLock = useRef(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [diffModal, setDiffModal] = useState<{ file: string; diff: string; loading: boolean; error?: string } | null>(null);
   const [createBranchModal, setCreateBranchModal] = useState(false);
   const [newBranchName, setNewBranchName] = useState('');
   const [createTagModal, setCreateTagModal] = useState(false);
   const [newTagName, setNewTagName] = useState('');
   const [newTagMessage, setNewTagMessage] = useState('');
-  const [syncConf, setSyncConf] = useState<SyncConf>(defaultSync);
-  const [syncStatus, setSyncStatus] = useState<{ running: boolean; pid: number | null; logs: string }>({ running: false, pid: null, logs: '' });
-  const [syncConfigs, setSyncConfigs] = useState<Record<string, SyncConf>>({});
-  const [diffModal, setDiffModal] = useState<{ file: string; diff: string } | null>(null);
-  const [pm2Apps, setPm2Apps] = useState<string[]>([]);
-  const [toast, setToast] = useState<{ msg: string; type: string } | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [mobileShowSidebar, setMobileShowSidebar] = useState(true);
+  const branchInputRef = useRef<HTMLInputElement>(null);
+  const tagInputRef = useRef<HTMLInputElement>(null);
 
-  const showToast = (msg: string, type = 'info') => { setToast({ msg, type }); setTimeout(() => setToast(null), 3000); };
-
-  // Check GitHub status on mount
   const checkGHStatus = useCallback(async () => {
+    const request = ++ghRequest.current;
     setGhLoading(true);
     try {
-      const data = await api('/github/status');
+      const data = await gitApi<GHStatus>('/github/status');
+      if (request !== ghRequest.current) return;
+      if (!data.gitUser || !data.sshKey || !data.github) throw new Error('The server returned an invalid GitHub status');
       setGhStatus(data);
-      if (data.gitUser?.name) setSetupName(data.gitUser.name);
-      if (data.gitUser?.email) setSetupEmail(data.gitUser.email);
-      if (data.sshKey?.publicKey) setSshPublicKey(data.sshKey.publicKey);
-      // Auto-advance setup step
-      if (data.gitUser?.name && data.gitUser?.email) {
-        if (data.sshKey?.exists) {
-          setSetupStep(3);
-        } else {
-          setSetupStep(2);
-        }
-      } else {
-        setSetupStep(1);
-      }
-    } catch {
-      // If check fails, assume configured and show normal view
-      setGhStatus({ configured: true, gitUser: { name: null, email: null }, sshKey: { exists: false, type: null, publicKey: null }, github: { connected: false, username: null } });
+      setSetupName(data.gitUser.name || '');
+      setSetupEmail(data.gitUser.email || '');
+      setGhError(null);
+    } catch (e: unknown) {
+      if (request === ghRequest.current) setGhError(errorMessage(e));
+    } finally {
+      if (request === ghRequest.current) setGhLoading(false);
     }
-    setGhLoading(false);
   }, []);
 
-  useEffect(() => { checkGHStatus(); }, [checkGHStatus]);
-
-  // ── Keyboard shortcuts ──
-  useEffect(() => {
-    const handleKey = (e: KeyboardEvent) => {
-      if (!selected) return;
-      if (e.ctrlKey && e.key === 's') { e.preventDefault(); handleCommitAndPush(); }
-      if (e.ctrlKey && e.key === 'r') { e.preventDefault(); refreshStatus(); }
-      if (e.ctrlKey && e.key === 'b') { e.preventDefault(); setCreateBranchModal(true); }
-      if (e.ctrlKey && e.key === 't') { e.preventDefault(); setCreateTagModal(true); }
-    };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [selected, commitMsg]);
-
-  // ── Setup handlers ──
-  const saveIdentity = async () => {
-    if (!setupName.trim() || !setupEmail.trim()) { showToast('Enter both name and email', 'error'); return; }
-    setSetupBusy(true);
-    const r = await api('/github/setup', { method: 'POST', body: JSON.stringify({ name: setupName.trim(), email: setupEmail.trim() }) });
-    setSetupBusy(false);
-    if (r.success) { showToast('Identity saved!', 'success'); setSetupStep(2); checkGHStatus(); }
-    else showToast('Failed: ' + r.error, 'error');
-  };
-
-  const generateKey = async (force = false) => {
-    setSetupBusy(true);
-    const r = await api('/github/generate-key', { method: 'POST', body: JSON.stringify({ email: setupEmail, force }) });
-    setSetupBusy(false);
-    if (r.success) {
-      setSshPublicKey(r.publicKey);
-      showToast('SSH key generated!', 'success');
-      // Stay on step 2 so user can copy key and add to GitHub
-      setGhStatus(prev => prev ? { ...prev, sshKey: { exists: true, type: 'ed25519', publicKey: r.publicKey } } : prev);
-    }
-    else showToast('Failed: ' + r.error, 'error');
-  };
-
-  const testConnection = async () => {
-    setSetupBusy(true);
-    setTestResult(null);
-    const r = await api('/github/test-connection', { method: 'POST' });
-    setSetupBusy(false);
-    setTestResult(r);
-    if (r.connected) { showToast(`Connected as @${r.username}!`, 'success'); checkGHStatus(); }
-    else showToast('Connection failed', 'error');
-  };
-
-  const disconnect = async () => {
-    const ok = await notify.confirm({
-      title: 'Disconnect GitHub?',
-      description: 'This removes your SSH keys and git config from this server.',
-      confirmLabel: 'Disconnect',
-      danger: true,
-    });
-    if (!ok) return;
-    const r = await api('/github/disconnect', { method: 'POST' });
-    if (r.success) { showToast('Disconnected', 'success'); setSettingsOpen(false); checkGHStatus(); }
-    else showToast('Failed: ' + r.error, 'error');
-  };
-
-  const cloneRepo = async () => {
-    if (!cloneUrl.trim() || !clonePath.trim()) { showToast('Enter URL and path', 'error'); return; }
-    setCloneBusy(true);
-    const r = await api('/github/clone', { method: 'POST', body: JSON.stringify({ url: cloneUrl.trim(), path: clonePath.trim() }) });
-    setCloneBusy(false);
-    if (r.success) { showToast('Cloned!', 'success'); setCloneUrl(''); setClonePath(''); loadRepos(); }
-    else showToast('Clone failed: ' + r.error, 'error');
-  };
-
-  const copyKey = () => {
-    try {
-      // Try modern API first (works on HTTPS/localhost)
-      if (navigator.clipboard && window.isSecureContext) {
-        navigator.clipboard.writeText(sshPublicKey).then(() => showToast('Copied!', 'success')).catch(() => fallbackCopy());
-      } else {
-        fallbackCopy();
-      }
-    } catch { fallbackCopy(); }
-  };
-
-  const fallbackCopy = () => {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = sshPublicKey;
-      ta.style.position = 'fixed';
-      ta.style.left = '-9999px';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      showToast('Copied!', 'success');
-    } catch { showToast('Copy failed — select and copy manually', 'error'); }
-  };
-
-  // ── Git repo handlers (same as before) ──
   const loadRepos = useCallback(async () => {
-    const data = await api('/repos');
-    setRepos(data.repos || []);
-    const sc = await api('/sync/config');
-    setSyncConfigs(sc.repos || {});
+    const request = ++reposRequest.current;
+    setReposLoading(true);
+    try {
+      const data = await gitApi<{ repos: Repo[] }>('/repos');
+      if (request !== reposRequest.current) return;
+      if (!Array.isArray(data.repos)) throw new Error('The server returned an invalid repository list');
+      setRepos(data.repos);
+      setReposError(null);
+    } catch (e: unknown) {
+      if (request === reposRequest.current) setReposError(errorMessage(e));
+    } finally {
+      if (request === reposRequest.current) setReposLoading(false);
+    }
+  }, []);
+
+  const loadSyncConfigs = useCallback(async () => {
+    const request = ++configRequest.current;
+    try {
+      const data = await gitApi<{ repos: Record<string, SyncConf> }>('/sync/config');
+      if (request === configRequest.current) { setSyncConfigs(data.repos || {}); setConfigsLoaded(true); setConfigsError(null); }
+    } catch (e: unknown) {
+      if (request === configRequest.current) setConfigsError(errorMessage(e));
+    }
   }, []);
 
   const loadSyncStatus = useCallback(async () => {
-    const data = await api('/sync/status');
-    setSyncStatus(data);
+    const request = ++syncStatusRequest.current;
+    try {
+      const data = await gitApi<SyncStatus>('/sync/status');
+      if (request === syncStatusRequest.current) { setSyncStatus(data); setSyncStatusError(null); }
+    } catch (e: unknown) {
+      if (request === syncStatusRequest.current) setSyncStatusError(errorMessage(e));
+    }
   }, []);
 
   const loadPm2Apps = useCallback(async () => {
     try {
-      const res = await fetch('/api/pm2/list', { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } });
-      const apps = await res.json();
-      setPm2Apps(Array.isArray(apps) ? apps.map((a: any) => a.name) : []);
-    } catch {}
+      const apps = await apiGet<Array<{ name: string }>>('/api/pm2/list');
+      if (!Array.isArray(apps)) throw new Error('The server returned an invalid application list');
+      setPm2Apps(apps.map(app => app.name));
+      setPm2Error(null);
+    } catch (e: unknown) { setPm2Error(errorMessage(e)); }
   }, []);
 
-  useEffect(() => {
-    if (ghStatus?.configured) { loadRepos(); loadSyncStatus(); loadPm2Apps(); const i = setInterval(loadSyncStatus, 10000); return () => clearInterval(i); }
-  }, [ghStatus?.configured]);
+  const applyStatus = useCallback((data: RepoStatus) => {
+    if (!Array.isArray(data.files)) throw new Error('The server returned an invalid working tree status');
+    setChanges(data.files);
+    setAhead(data.ahead || 0);
+    setBehind(data.behind || 0);
+    setStatusKnown(true);
+  }, []);
 
-  const selectRepo = async (repoPath: string) => {
-    setSelected(repoPath);
-    setTab('changes');
-    loadBranches();
-    loadTags();
-    setMobileShowSidebar(false);
-    const [info, status, log, sc] = await Promise.all([
-      api(`/info?repo=${encodeURIComponent(repoPath)}`),
-      api(`/status?repo=${encodeURIComponent(repoPath)}`),
-      api(`/log?repo=${encodeURIComponent(repoPath)}&limit=20`),
-      api('/sync/config'),
+  const loadRepository = useCallback(async (path: string, reset = false, preserveSync = false) => {
+    repositoryController.current?.abort();
+    const controller = new AbortController();
+    repositoryController.current = controller;
+    const generation = ++selection.current;
+    const statusGeneration = ++statusRequest.current;
+    const configGeneration = ++configRequest.current;
+    const changed = selectedRef.current !== path;
+    selectedRef.current = path;
+    setSelected(path);
+    setRepoLoading(true);
+    setRepoErrors({});
+    if (changed || reset) {
+      setTab('changes'); setBranch(''); setBranches([]); setRemoteUrl(''); setLastCommit(null);
+      setChanges([]); setCommits([]); setTags([]); setAhead(0); setBehind(0); setStatusKnown(false);
+      setCommitMsg(''); setSyncConf({ ...defaultSync }); setSyncDirty(false);
+      setDiffModal(null); setCreateBranchModal(false); setCreateTagModal(false); diffRequest.current += 1;
+    }
+    const options = { signal: controller.signal };
+    const encoded = encodeURIComponent(path);
+    // All reads receive the selected path explicitly. A generation guard also
+    // rejects old responses if fetch cancellation arrives after the response.
+    const [info, status, log, branchData, tagData, config] = await Promise.allSettled([
+      gitApi<RepoInfo>(`/info?repo=${encoded}`, options),
+      gitApi<RepoStatus>(`/status?repo=${encoded}`, options),
+      gitApi<{ commits: Commit[] }>(`/log?repo=${encoded}&limit=20`, options),
+      gitApi<{ branches: Branch[]; current?: string }>(`/branches?repo=${encoded}`, options),
+      gitApi<{ tags: GitTag[] }>(`/tags?repo=${encoded}`, options),
+      gitApi<{ repos: Record<string, SyncConf> }>('/sync/config', options),
     ]);
-    if (!info.error) { setBranch(info.branch); setBranches(info.branches?.filter((b: string) => !b.startsWith('remotes/')) || []); setRemoteUrl(info.remotes?.[0]?.url || ''); setLastCommit(info.lastCommit); }
-    if (!status.error) { setChanges(status.files || []); setAhead(status.ahead || 0); setBehind(status.behind || 0); }
-    if (!log.error) { setCommits(log.commits || []); }
-    setSyncConf(sc.repos?.[repoPath] || defaultSync);
-    setSyncConfigs(sc.repos || {});
+    if (generation !== selection.current || selectedRef.current !== path || controller.signal.aborted) return;
+    const errors: RepoErrors = {};
+    const accept = <T,>(result: PromiseSettledResult<T>, key: Resource, apply: (data: T) => void) => {
+      if (result.status === 'rejected') { errors[key] = errorMessage(result.reason); return; }
+      try { apply(result.value); } catch (e: unknown) { errors[key] = errorMessage(e); }
+    };
+    accept(info, 'info', data => { setBranch(data.branch || ''); setRemoteUrl(data.remotes?.[0]?.url || ''); setLastCommit(data.lastCommit || null); });
+    if (statusGeneration === statusRequest.current) accept(status, 'status', applyStatus);
+    accept(log, 'log', data => { if (!Array.isArray(data.commits)) throw new Error('Invalid commit history'); setCommits(data.commits); });
+    accept(branchData, 'branches', data => {
+      if (!Array.isArray(data.branches) || data.branches.some(item => typeof item?.name !== 'string')) throw new Error('Invalid branch list');
+      setBranches(data.branches);
+      const current = data.current || data.branches.find(item => item.isCurrent)?.name;
+      if (current) setBranch(current);
+    });
+    accept(tagData, 'tags', data => { if (!Array.isArray(data.tags)) throw new Error('Invalid tag list'); setTags(data.tags); });
+    accept(config, 'sync', data => { if (configGeneration === configRequest.current) { setSyncConfigs(data.repos || {}); setConfigsLoaded(true); setConfigsError(null); } if (!preserveSync) { setSyncConf({ ...defaultSync, ...data.repos?.[path] }); setSyncDirty(false); } });
+    setRepoErrors(current => ({ ...errors, ...(statusGeneration !== statusRequest.current ? { status: current.status } : {}) }));
+    setRepoLoading(false);
+  }, [applyStatus]);
+
+  const refreshStatus = useCallback(async () => {
+    const path = selectedRef.current;
+    if (!path) return;
+    const generation = selection.current;
+    const request = ++statusRequest.current;
+    try {
+      const data = await gitApi<RepoStatus>(`/status?repo=${encodeURIComponent(path)}`, { signal: repositoryController.current?.signal });
+      if (selectedRef.current !== path || generation !== selection.current || request !== statusRequest.current) return;
+      applyStatus(data);
+      setRepoErrors(current => ({ ...current, status: undefined }));
+    } catch (e: unknown) {
+      if (selectedRef.current === path && generation === selection.current && request === statusRequest.current) setRepoErrors(current => ({ ...current, status: errorMessage(e) }));
+    }
+  }, [applyStatus]);
+
+  useEffect(() => { void checkGHStatus(); return () => { ghRequest.current += 1; }; }, [checkGHStatus]);
+  useEffect(() => {
+    if (!ghStatus?.configured) return;
+    void loadRepos(); void loadSyncConfigs(); void loadSyncStatus(); void loadPm2Apps();
+    const interval = setInterval(() => void loadSyncStatus(), 10000);
+    return () => { clearInterval(interval); reposRequest.current += 1; configRequest.current += 1; syncStatusRequest.current += 1; };
+  }, [ghStatus?.configured, loadRepos, loadSyncConfigs, loadSyncStatus, loadPm2Apps]);
+  useEffect(() => {
+    if (!selected || repoLoading || busy) return;
+    const interval = setInterval(() => void refreshStatus(), 10000);
+    return () => clearInterval(interval);
+  }, [selected, repoLoading, busy, refreshStatus]);
+  useEffect(() => () => { repositoryController.current?.abort(); selection.current += 1; diffRequest.current += 1; }, []);
+
+  const runRepoAction = async (label: string, action: (path: string) => Promise<string | void>, refresh = true) => {
+    const path = selectedRef.current;
+    if (!path || actionLock.current) return false;
+    actionLock.current = true;
+    statusRequest.current += 1;
+    setBusy(label);
+    let success = false;
+    try {
+      const message = await action(path);
+      if (message) toast.success({ title: message });
+      success = true;
+    } catch (e: unknown) { toast.error({ title: `${label} failed`, description: errorMessage(e) }); }
+    finally {
+      if (refresh && selectedRef.current === path) await loadRepository(path, false, syncDirty);
+      actionLock.current = false;
+      setBusy('');
+    }
+    return success;
   };
 
-  const refreshStatus = async () => {
-    if (!selected) return;
-    const status = await api(`/status?repo=${encodeURIComponent(selected)}`);
-    if (!status.error) { setChanges(status.files || []); setAhead(status.ahead || 0); setBehind(status.behind || 0); }
+  const runSettingsAction = async (label: string, action: () => Promise<void>) => {
+    if (actionLock.current) return;
+    actionLock.current = true; setBusy(label); setSettingsError(null);
+    try { await action(); }
+    catch (e: unknown) { setSettingsError(errorMessage(e)); }
+    finally { actionLock.current = false; setBusy(''); }
   };
 
-  useEffect(() => { if (selected) { const i = setInterval(refreshStatus, 10000); return () => clearInterval(i); } }, [selected]);
+  const selectRepo = async (path: string) => {
+    if (actionLock.current) return;
+    if (syncDirty && !await toast.confirm({ title: 'Leave unsaved sync settings?', description: 'The changes to these sync settings have not been saved.', confirmLabel: 'Leave settings' })) return;
+    setSidebarOpen(false);
+    void loadRepository(path, path !== selectedRef.current);
+  };
 
-  const stageAll = async () => { await api('/stage', { method: 'POST', body: JSON.stringify({ repo: selected, files: ['.'] }) }); refreshStatus(); showToast('All files staged', 'success'); };
   const commitAndPush = async () => {
-    if (!commitMsg.trim()) { showToast('Enter a commit message', 'error'); return; }
-    setLoading(true);
-    await api('/stage', { method: 'POST', body: JSON.stringify({ repo: selected, files: ['.'] }) });
-    const cr = await api('/commit', { method: 'POST', body: JSON.stringify({ repo: selected, message: commitMsg }) });
-    if (cr.error) { showToast('Commit failed: ' + cr.error, 'error'); setLoading(false); return; }
-    const pr = await api('/push', { method: 'POST', body: JSON.stringify({ repo: selected }) });
-    if (pr.error) { showToast('Push failed: ' + pr.error, 'error'); setLoading(false); return; }
-    setCommitMsg(''); showToast('Committed & pushed!', 'success'); selectRepo(selected!); setLoading(false);
+    if (!commitMsg.trim() || !changes.length || repoLoading || repoErrors.status) return;
+    const message = commitMsg.trim();
+    await runRepoAction('Commit and push', async path => {
+      await gitPost('/stage', { repo: path, files: ['.'] });
+      await gitPost('/commit', { repo: path, message });
+      setCommitMsg('');
+      try { await gitPost('/push', { repo: path }); }
+      catch (e: unknown) { throw new Error(`The commit was created locally, but the push failed: ${errorMessage(e)}. Use Push to retry.`); }
+      return 'Changes committed and pushed';
+    });
   };
-  const pull = async () => { showToast('Pulling...', 'info'); const r = await api('/pull', { method: 'POST', body: JSON.stringify({ repo: selected }) }); if (r.error) { showToast('Pull failed: ' + r.error, 'error'); return; } showToast('Pulled!', 'success'); selectRepo(selected!); };
-  const push = async () => { showToast('Pushing...', 'info'); const r = await api('/push', { method: 'POST', body: JSON.stringify({ repo: selected }) }); if (r.error) { showToast('Push failed: ' + r.error, 'error'); return; } showToast('Pushed!', 'success'); selectRepo(selected!); };
-  const viewDiff = async (file: string) => { const d = await api(`/diff?repo=${encodeURIComponent(selected!)}&file=${encodeURIComponent(file)}`); setDiffModal({ file, diff: d.diff || 'No changes' }); };
+
+  const viewDiff = async (file: string) => {
+    const path = selectedRef.current;
+    if (!path) return;
+    const request = ++diffRequest.current;
+    const generation = selection.current;
+    setDiffModal({ file, diff: '', loading: true });
+    try {
+      const data = await gitApi<{ diff: string }>(`/diff?repo=${encodeURIComponent(path)}&file=${encodeURIComponent(file)}`, { signal: repositoryController.current?.signal });
+      if (request === diffRequest.current && generation === selection.current && selectedRef.current === path) setDiffModal({ file, diff: data.diff || 'No diff available', loading: false });
+    } catch (e: unknown) {
+      if (request === diffRequest.current && generation === selection.current) setDiffModal({ file, diff: '', loading: false, error: errorMessage(e) });
+    }
+  };
+
   const discardFile = async (file: string) => {
-    const ok = await notify.confirm({
-      title: `Discard changes to ${file}?`,
-      description: 'Your edits to this file are lost permanently.',
-      confirmLabel: 'Discard',
-      danger: true,
-    });
-    if (!ok) return;
-    await api('/discard', { method: 'POST', body: JSON.stringify({ repo: selected, file }) });
-    showToast('Discarded', 'success');
-    refreshStatus();
-  };
-  const switchBranch = async (br: string) => { const r = await api('/checkout', { method: 'POST', body: JSON.stringify({ repo: selected, branch: br }) }); if (r.error) { showToast('Switch failed: ' + r.error, 'error'); return; } showToast(`Switched to ${br}`, 'success'); selectRepo(selected!); };
-  const saveSyncSettings = async (conf?: SyncConf) => { const c = conf || syncConf; const r = await api('/sync/config', { method: 'POST', body: JSON.stringify({ repo: selected, ...c }) }); if (r.error) { showToast('Save failed: ' + r.error, 'error'); return; } showToast(c.enabled ? 'Auto-sync enabled!' : 'Auto-sync disabled!', 'success'); loadRepos(); };
-
-  const handleCommitAndPush = async () => {
-    if (!commitMsg.trim()) { showToast('Enter a commit message', 'error'); return; }
-    await commitAndPush();
+    const path = selectedRef.current;
+    if (!await toast.confirm({ title: `Discard changes to ${file}?`, description: 'Your uncommitted edits to this file will be lost permanently.', confirmLabel: 'Discard changes', danger: true }) || selectedRef.current !== path) return;
+    await runRepoAction('Discard changes', async repo => { await gitPost('/discard', { repo, file }); return 'Changes discarded'; });
   };
 
-  const handleStash = async () => {
-    if (!selected) return;
-    const r = await api('/stash', { method: 'POST', body: JSON.stringify({ repo: selected, message: 'WIP' }) });
-    if (r.success) { showToast(r.stashed ? 'Changes stashed!' : r.message, r.stashed ? 'success' : 'info'); refreshStatus(); }
+  const switchBranch = async (name: string) => {
+    if (name === branch || !name || busy) return;
+    const path = selectedRef.current;
+    if (!await toast.confirm({ title: `Switch to ${name}?`, description: 'Git will switch the working tree to this branch. Stash or commit unfinished changes first.', confirmLabel: 'Switch branch' }) || selectedRef.current !== path) return;
+    await runRepoAction('Switch branch', async repo => { await gitPost('/branch/checkout', { repo, name, branch: name }); return `Switched to ${name}`; });
   };
 
-  const handleUnstash = async () => {
-    if (!selected) return;
-    const r = await api('/stash/pop', { method: 'POST', body: JSON.stringify({ repo: selected }) });
-    if (r.success) { showToast('Stash popped!', 'success'); refreshStatus(); }
+  const deleteBranch = async (name: string) => {
+    if (name === branch) return;
+    const path = selectedRef.current;
+    if (!await toast.confirm({ title: `Delete branch ${name}?`, description: 'This deletes the local branch, including unmerged work. Unmerged commits may become unreachable.', confirmLabel: 'Delete branch', danger: true }) || selectedRef.current !== path) return;
+    await runRepoAction('Delete branch', async repo => { await gitPost('/branch/delete', { repo, name }); return `Deleted branch ${name}`; });
   };
 
-  const handleCreateBranch = async () => {
-    if (!selected || !newBranchName.trim()) return;
-    const r = await api('/branch/create', { method: 'POST', body: JSON.stringify({ repo: selected, name: newBranchName.trim() }) });
-    if (r.success) { showToast(`Created branch ${newBranchName}!`, 'success'); setNewBranchName(''); setCreateBranchModal(false); loadBranches(); }
+  const deleteTag = async (name: string) => {
+    const path = selectedRef.current;
+    if (!await toast.confirm({ title: `Delete tag ${name}?`, description: 'This removes the local tag. Tags already pushed to the remote remain there.', confirmLabel: 'Delete tag', danger: true }) || selectedRef.current !== path) return;
+    await runRepoAction('Delete tag', async repo => { await gitApi('/tag', { method: 'DELETE', body: JSON.stringify({ repo, name }) }); return `Deleted tag ${name}`; });
   };
 
-  const handleDeleteBranch = async (branchName: string) => {
-    if (branchName === branch) return showToast("Can't delete current branch", 'error');
-    const ok = await notify.confirm({
-      title: `Delete branch ${branchName}?`,
-      description: 'Unmerged commits on this branch may become unreachable.',
-      confirmLabel: 'Delete',
-      danger: true,
-    });
-    if (!ok) return;
-    const r = await api('/branch/delete', { method: 'POST', body: JSON.stringify({ repo: selected, name: branchName }) });
-    if (r.success) { showToast(`Deleted branch ${branchName}`, 'success'); loadBranches(); }
+  const toggleRepoSync = async (path: string) => {
+    if (actionLock.current || !configsLoaded || configsError) return;
+    if (path === selectedRef.current && syncDirty && !await toast.confirm({ title: 'Replace unsaved sync settings?', description: 'This quick toggle uses the last saved settings. Unsaved edits in the current repository will be discarded.', confirmLabel: 'Use saved settings' })) return;
+    if (actionLock.current) return;
+    actionLock.current = true;
+    setBusy('Update auto-sync');
+    const config = { ...defaultSync, ...syncConfigs[path], enabled: !syncConfigs[path]?.enabled };
+    configRequest.current += 1;
+    try {
+      await gitPost('/sync/config', { repo: path, ...config });
+      setSyncConfigs(current => ({ ...current, [path]: config }));
+      if (selectedRef.current === path) { setSyncConf(config); setSyncDirty(false); }
+      toast.success({ title: `Auto-sync ${config.enabled ? 'enabled' : 'disabled'} for ${repoName(path)}` });
+      void loadSyncStatus();
+    } catch (e: unknown) { toast.error({ title: 'Could not change auto-sync', description: errorMessage(e) }); }
+    finally { actionLock.current = false; setBusy(''); }
   };
 
-  const handleSwitchBranch = async (branchName: string) => {
-    if (branchName === branch) return;
-    const ok = await notify.confirm({
-      title: `Switch to ${branchName}?`,
-      description: 'Uncommitted changes may be lost.',
-      confirmLabel: 'Switch',
-    });
-    if (!ok) return;
-    const r = await api('/branch/checkout', { method: 'POST', body: JSON.stringify({ repo: selected, branch: branchName }) });
-    if (r.success) { showToast(`Switched to ${branchName}`, 'success'); loadBranches(); refreshStatus(); }
+  const updateSync = (patch: Partial<SyncConf>) => { setSyncConf(current => ({ ...current, ...patch })); setSyncDirty(true); };
+  const validInterval = Number.isInteger(syncConf.intervalSeconds) && syncConf.intervalSeconds >= 5 && syncConf.intervalSeconds <= 86400;
+  const saveSyncSettings = async () => {
+    if (!validInterval || !syncConf.commitMessage.trim()) return;
+    const config = { ...syncConf };
+    await runRepoAction('Save sync settings', async repo => {
+      configRequest.current += 1;
+      await gitPost('/sync/config', { repo, ...config });
+      setSyncConfigs(current => ({ ...current, [repo]: config }));
+      setSyncDirty(false);
+      void loadSyncStatus();
+      return config.enabled ? 'Auto-sync settings saved and enabled' : 'Auto-sync settings saved';
+    }, false);
   };
 
-  const loadBranches = async () => {
-    if (!selected) return;
-    const r = await api('/branches?repo=' + encodeURIComponent(selected));
-    if (r.branches) { setBranches(r.branches); if (r.current) setBranch(r.current); }
-  };
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (!selected || actionLock.current || document.querySelector('[data-panel-modal]') || !(event.ctrlKey || event.metaKey)) return;
+      const editable = event.target instanceof HTMLElement && !!event.target.closest('input, textarea, select, [contenteditable="true"]');
+      if (event.key.toLowerCase() === 's' && tab === 'changes') { event.preventDefault(); void commitAndPush(); }
+      if (event.key.toLowerCase() === 'r' && !editable) { event.preventDefault(); void refreshStatus(); }
+      if (event.key.toLowerCase() === 'b' && !editable) { event.preventDefault(); setCreateBranchModal(true); }
+      if (event.key.toLowerCase() === 't' && !editable) { event.preventDefault(); setCreateTagModal(true); }
+    };
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  });
 
-  const handleCreateTag = async () => {
-    if (!selected || !newTagName.trim()) return;
-    const r = await api('/tag/create', { method: 'POST', body: JSON.stringify({ repo: selected, name: newTagName.trim(), message: newTagMessage.trim() }) });
-    if (r.success) { showToast(`Created tag ${newTagName}!`, 'success'); setNewTagName(''); setNewTagMessage(''); setCreateTagModal(false); loadTags(); }
-  };
-
-  const handleDeleteTag = async (tagName: string) => {
-    const ok = await notify.confirm({
-      title: `Delete tag ${tagName}?`,
-      confirmLabel: 'Delete',
-      danger: true,
-    });
-    if (!ok) return;
-    const r = await api('/tag', { method: 'DELETE', body: JSON.stringify({ repo: selected, name: tagName }) });
-    if (r.success) { showToast(`Deleted tag ${tagName}`, 'success'); loadTags(); }
-  };
-
-  const loadTags = async () => {
-    if (!selected) return;
-    const r = await api('/tags?repo=' + encodeURIComponent(selected));
-    if (r.tags) setTags(r.tags);
-  };
-
-  const statusColor = (s: string) => s === 'M' ? 'text-amber-400 bg-amber-400/10' : s === 'D' ? 'text-red-400 bg-red-400/10' : (s === '??' || s === 'A') ? 'text-emerald-400 bg-emerald-400/10' : 'text-blue-400 bg-blue-400/10';
-  const statusLabel = (s: string) => s === 'M' ? 'Modified' : s === 'D' ? 'Deleted' : s === '??' ? 'New' : s === 'A' ? 'Added' : s;
-
-  // ── Loading state ──
-  if (ghLoading) {
-    return (
-      <div className="h-full flex items-center justify-center">
-        <Loader2 className="w-8 h-8 text-accent animate-spin" />
-      </div>
-    );
-  }
-
-  // ──────────────────────────────────────────────
-  //  SETUP WIZARD (when GitHub is not configured)
-  // ──────────────────────────────────────────────
-  if (ghStatus && !ghStatus.configured) {
-    return (
-      <div className="h-full overflow-y-auto p-4 lg:p-8">
-        {/* Toast */}
-        {toast && (
-          <div className={`fixed top-4 right-4 z-[100] px-4 py-2.5 rounded-lg text-sm font-medium shadow-lg
-            ${toast.type === 'success' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' :
-              toast.type === 'error' ? 'bg-red-500/20 text-red-400 border border-red-500/30' :
-              'bg-blue-500/20 text-blue-400 border border-blue-500/30'}`}>
-            {toast.msg}
-          </div>
-        )}
-
-        <div className="max-w-2xl mx-auto">
-          {/* Header */}
-          <div className="text-center mb-8">
-            <div className="inline-flex items-center justify-center w-16 h-16 rounded-card bg-accent/10 border border-accent/20 mb-4">
-              <Github className="w-8 h-8 text-accent" />
-            </div>
-            <h1 className="text-2xl font-bold text-white mb-2">Connect to GitHub</h1>
-            <p className="text-muted text-sm">Set up Git and SSH to sync your repositories</p>
-          </div>
-
-          {/* Progress bar */}
-          <div className="flex items-center gap-2 mb-8 px-4">
-            {[1, 2, 3].map(s => (
-              <React.Fragment key={s}>
-                <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-semibold transition-all
-                  ${setupStep > s ? 'bg-emerald-500 text-white' : setupStep === s ? 'bg-accent text-white' : 'bg-raised text-subtle'}`}>
-                  {setupStep > s ? <CheckCircle className="w-4 h-4" /> : s}
-                </div>
-                {s < 3 && <div className={`flex-1 h-0.5 rounded transition-all ${setupStep > s ? 'bg-emerald-500' : 'bg-raised'}`} />}
-              </React.Fragment>
-            ))}
-          </div>
-
-          {/* Step 1: Git Identity */}
-          <div className={`mb-4 bg-surface border rounded-control overflow-hidden transition-all
-            ${setupStep === 1 ? 'border-accent/30' : setupStep > 1 ? 'border-emerald-500/30' : 'border-line opacity-50'}`}>
-            <div className="flex items-center gap-3 px-5 py-4 cursor-pointer" onClick={() => setupStep >= 1 && setSetupStep(1)}>
-              <div className={`w-10 h-10 rounded-control flex items-center justify-center
-                ${setupStep > 1 ? 'bg-emerald-500/10 text-emerald-400' : setupStep === 1 ? 'bg-accent/10 text-accent' : 'bg-raised text-subtle'}`}>
-                <User className="w-5 h-5" />
-              </div>
-              <div className="flex-1">
-                <h3 className="text-white font-semibold text-sm">Git Identity</h3>
-                <p className="text-subtle text-xs">Name and email for commits</p>
-              </div>
-              {setupStep > 1 && <CheckCircle className="w-5 h-5 text-emerald-400" />}
-            </div>
-            {setupStep === 1 && (
-              <div className="px-5 pb-5 border-t border-line pt-4 space-y-3">
-                <div>
-                  <label className="text-xs text-muted mb-1 block">Full Name</label>
-                  <div className="relative">
-                    <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-subtle" />
-                    <input value={setupName} onChange={e => setSetupName(e.target.value)} placeholder="Your name"
-                      className="w-full bg-canvas border border-line rounded-lg pl-10 pr-3 py-2.5 text-sm text-white placeholder-dark-500 focus:border-accent outline-none" />
-                  </div>
-                </div>
-                <div>
-                  <label className="text-xs text-muted mb-1 block">Email</label>
-                  <div className="relative">
-                    <Mail className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-subtle" />
-                    <input value={setupEmail} onChange={e => setSetupEmail(e.target.value)} placeholder="your@email.com" type="email"
-                      className="w-full bg-canvas border border-line rounded-lg pl-10 pr-3 py-2.5 text-sm text-white placeholder-dark-500 focus:border-accent outline-none" />
-                  </div>
-                </div>
-                <button onClick={saveIdentity} disabled={setupBusy}
-                  className="w-full px-4 py-2.5 bg-accent hover:bg-accent/80 text-white rounded-lg text-sm font-medium transition flex items-center justify-center gap-2 disabled:opacity-50">
-                  {setupBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                  Save & Continue
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Step 2: SSH Key */}
-          <div className={`mb-4 bg-surface border rounded-control overflow-hidden transition-all
-            ${setupStep === 2 ? 'border-accent/30' : setupStep > 2 ? 'border-emerald-500/30' : 'border-line opacity-50'}`}>
-            <div className="flex items-center gap-3 px-5 py-4 cursor-pointer" onClick={() => setupStep >= 2 && setSetupStep(2)}>
-              <div className={`w-10 h-10 rounded-control flex items-center justify-center
-                ${setupStep > 2 ? 'bg-emerald-500/10 text-emerald-400' : setupStep === 2 ? 'bg-accent/10 text-accent' : 'bg-raised text-subtle'}`}>
-                <Key className="w-5 h-5" />
-              </div>
-              <div className="flex-1">
-                <h3 className="text-white font-semibold text-sm">SSH Key</h3>
-                <p className="text-subtle text-xs">Secure authentication with GitHub</p>
-              </div>
-              {setupStep > 2 && <CheckCircle className="w-5 h-5 text-emerald-400" />}
-            </div>
-            {setupStep === 2 && (
-              <div className="px-5 pb-5 border-t border-line pt-4 space-y-4">
-                {/* Access Mode Selector */}
-                {!(ghStatus.sshKey.exists && sshPublicKey) && (
-                  <div className="space-y-3">
-                    <label className="text-xs text-muted font-medium block">Access Level</label>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <button onClick={() => setAccessMode('full')}
-                        className={`text-left p-3 rounded-lg border transition-all ${accessMode === 'full'
-                          ? 'border-accent/40 bg-accent/5'
-                          : 'border-line bg-canvas hover:border-line'}`}>
-                        <div className="flex items-center gap-2 mb-1">
-                          <Github className={`w-4 h-4 ${accessMode === 'full' ? 'text-accent' : 'text-subtle'}`} />
-                          <span className={`text-sm font-medium ${accessMode === 'full' ? 'text-white' : 'text-muted'}`}>Full Account</span>
-                        </div>
-                        <p className="text-[11px] text-subtle">Access all your repositories</p>
-                      </button>
-                      <button onClick={() => setAccessMode('deploy')}
-                        className={`text-left p-3 rounded-lg border transition-all ${accessMode === 'deploy'
-                          ? 'border-accent/40 bg-accent/5'
-                          : 'border-line bg-canvas hover:border-line'}`}>
-                        <div className="flex items-center gap-2 mb-1">
-                          <ShieldCheck className={`w-4 h-4 ${accessMode === 'deploy' ? 'text-accent' : 'text-subtle'}`} />
-                          <span className={`text-sm font-medium ${accessMode === 'deploy' ? 'text-white' : 'text-muted'}`}>Single Repo</span>
-                        </div>
-                        <p className="text-[11px] text-subtle">Deploy key for one repository</p>
-                      </button>
-                    </div>
-                    {accessMode === 'deploy' && (
-                      <div>
-                        <label className="text-xs text-muted mb-1 block">Repository (owner/repo)</label>
-                        <input value={deployRepo} onChange={e => setDeployRepo(e.target.value)} placeholder="username/repo-name"
-                          className="w-full bg-canvas border border-line rounded-lg px-3 py-2.5 text-sm text-white placeholder-dark-500 focus:border-accent outline-none" />
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {ghStatus.sshKey.exists && sshPublicKey ? (
-                  <>
-                    <div>
-                      <label className="text-xs text-muted mb-1.5 block">Your SSH Public Key</label>
-                      <div className="bg-canvas border border-line rounded-lg p-3 font-mono text-xs text-muted break-all max-h-24 overflow-y-auto select-all">
-                        {sshPublicKey}
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <button onClick={copyKey} className="px-3 py-2 bg-raised hover:bg-raised text-ink text-xs rounded-lg transition flex items-center gap-1.5">
-                        <Copy className="w-3.5 h-3.5" /> Copy Key
-                      </button>
-                      {accessMode === 'deploy' && deployRepo ? (
-                        <a href={`https://github.com/${deployRepo}/settings/keys/new`} target="_blank" rel="noopener noreferrer"
-                          className="px-3 py-2 bg-accent/10 hover:bg-accent/20 text-accent text-xs rounded-lg transition flex items-center gap-1.5 border border-accent/20">
-                          <ExternalLink className="w-3.5 h-3.5" /> Add Deploy Key
-                        </a>
-                      ) : (
-                        <a href="https://github.com/settings/ssh/new" target="_blank" rel="noopener noreferrer"
-                          className="px-3 py-2 bg-accent/10 hover:bg-accent/20 text-accent text-xs rounded-lg transition flex items-center gap-1.5 border border-accent/20">
-                          <ExternalLink className="w-3.5 h-3.5" /> Add to GitHub
-                        </a>
-                      )}
-                      <button onClick={() => generateKey(true)} className="px-3 py-2 bg-raised hover:bg-raised text-muted text-xs rounded-lg transition flex items-center gap-1.5">
-                        <RefreshCw className="w-3.5 h-3.5" /> Regenerate
-                      </button>
-                    </div>
-                    <div className="bg-canvas/50 border border-line rounded-lg p-3 space-y-1.5">
-                      {accessMode === 'deploy' && deployRepo ? (
-                        <>
-                          <p className="text-xs text-muted font-medium">🔒 Deploy Key — single repo access</p>
-                          <p className="text-xs text-subtle">1. Copy the key above</p>
-                          <p className="text-xs text-subtle">2. Click "Add Deploy Key" to open <span className="text-muted font-medium">{deployRepo}</span> settings</p>
-                          <p className="text-xs text-subtle">3. Give it a title, paste the key, check "Allow write access" if needed</p>
-                          <p className="text-xs text-subtle">4. Come back and proceed to step 3</p>
-                        </>
-                      ) : (
-                        <>
-                          <p className="text-xs text-muted font-medium">📋 Full access — all repositories</p>
-                          <p className="text-xs text-subtle">1. Copy the key above</p>
-                          <p className="text-xs text-subtle">2. Click "Add to GitHub" to open GitHub settings</p>
-                          <p className="text-xs text-subtle">3. Paste the key and save</p>
-                          <p className="text-xs text-subtle">4. Come back and proceed to step 3</p>
-                        </>
-                      )}
-                    </div>
-                    <button onClick={() => setSetupStep(3)}
-                      className="w-full px-4 py-2.5 bg-accent hover:bg-accent/80 text-white rounded-lg text-sm font-medium transition flex items-center justify-center gap-2">
-                      <ArrowRight className="w-4 h-4" /> Continue to Verify
-                    </button>
-                  </>
-                ) : (
-                  <div className="text-center py-4">
-                    <Key className="w-10 h-10 text-subtle mx-auto mb-3" />
-                    <p className="text-muted text-sm mb-4">
-                      {accessMode === 'deploy' ? 'Generate a deploy key for single-repo access' : 'Generate an SSH key for GitHub authentication'}
-                    </p>
-                    <button onClick={() => generateKey(false)} disabled={setupBusy || (accessMode === 'deploy' && !deployRepo.trim())}
-                      className="px-6 py-2.5 bg-accent hover:bg-accent/80 text-white rounded-lg text-sm font-medium transition flex items-center justify-center gap-2 mx-auto disabled:opacity-50">
-                      {setupBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Key className="w-4 h-4" />}
-                      Generate SSH Key
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Step 3: Verify Connection */}
-          <div className={`mb-4 bg-surface border rounded-control overflow-hidden transition-all
-            ${setupStep === 3 ? 'border-accent/30' : 'border-line opacity-50'}`}>
-            <div className="flex items-center gap-3 px-5 py-4 cursor-pointer" onClick={() => setupStep >= 3 && setSetupStep(3)}>
-              <div className={`w-10 h-10 rounded-control flex items-center justify-center
-                ${ghStatus.github.connected ? 'bg-emerald-500/10 text-emerald-400' : setupStep === 3 ? 'bg-accent/10 text-accent' : 'bg-raised text-subtle'}`}>
-                <Wifi className="w-5 h-5" />
-              </div>
-              <div className="flex-1">
-                <h3 className="text-white font-semibold text-sm">Verify Connection</h3>
-                <p className="text-subtle text-xs">Test SSH connection to GitHub</p>
-              </div>
-              {ghStatus.github.connected && <CheckCircle className="w-5 h-5 text-emerald-400" />}
-            </div>
-            {setupStep === 3 && (
-              <div className="px-5 pb-5 border-t border-line pt-4">
-                {testResult?.connected || ghStatus.github.connected ? (
-                  <div className="text-center py-6">
-                    <div className="inline-flex items-center justify-center w-16 h-16 rounded-card bg-emerald-500/10 border border-emerald-500/20 mb-4">
-                      <CheckCircle className="w-8 h-8 text-emerald-400" />
-                    </div>
-                    <p className="text-white font-semibold mb-1">Connected to GitHub!</p>
-                    <p className="text-muted text-sm mb-6">Authenticated as <span className="text-accent font-semibold">@{testResult?.username || ghStatus.github.username}</span></p>
-                    <button onClick={checkGHStatus}
-                      className="px-6 py-2.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20 rounded-lg text-sm font-medium transition flex items-center justify-center gap-2 mx-auto">
-                      <ArrowRight className="w-4 h-4" /> Continue to Git Sync
-                    </button>
-                  </div>
-                ) : testResult && !testResult.connected ? (
-                  <div className="text-center py-6">
-                    <div className="inline-flex items-center justify-center w-16 h-16 rounded-card bg-red-500/10 border border-red-500/20 mb-4">
-                      <XCircle className="w-8 h-8 text-red-400" />
-                    </div>
-                    <p className="text-white font-semibold mb-1">Connection Failed</p>
-                    <p className="text-muted text-sm mb-2">Make sure you've added your SSH key to GitHub</p>
-                    {testResult.error && (
-                      <pre className="bg-canvas rounded-lg p-2 text-xs text-red-400/70 font-mono mb-4 max-h-20 overflow-auto text-left">{testResult.error}</pre>
-                    )}
-                    <div className="flex gap-2 justify-center">
-                      <button onClick={testConnection} disabled={setupBusy}
-                        className="px-4 py-2 bg-accent/10 hover:bg-accent/20 text-accent text-sm rounded-lg transition flex items-center gap-1.5 border border-accent/20 disabled:opacity-50">
-                        {setupBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />} Try Again
-                      </button>
-                      <button onClick={() => setSetupStep(2)}
-                        className="px-4 py-2 bg-raised hover:bg-raised text-muted text-sm rounded-lg transition">
-                        ← Back to Key
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="text-center py-6">
-                    <Wifi className="w-10 h-10 text-subtle mx-auto mb-3" />
-                    <p className="text-muted text-sm mb-4">Test your SSH connection to GitHub</p>
-                    <button onClick={testConnection} disabled={setupBusy}
-                      className="px-6 py-2.5 bg-accent hover:bg-accent/80 text-white rounded-lg text-sm font-medium transition flex items-center justify-center gap-2 mx-auto disabled:opacity-50">
-                      {setupBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wifi className="w-4 h-4" />}
-                      Test Connection
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // ──────────────────────────────────────────
-  //  NORMAL GIT SYNC VIEW (GitHub connected)
-  // ──────────────────────────────────────────
-  return (
-    <div className="h-full flex flex-col lg:flex-row gap-3 p-3 lg:p-4 overflow-hidden">
-      {/* Toast */}
-      {toast && (
-        <div className={`fixed top-4 right-4 z-[100] px-4 py-2.5 rounded-lg text-sm font-medium shadow-lg
-          ${toast.type === 'success' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' :
-            toast.type === 'error' ? 'bg-red-500/20 text-red-400 border border-red-500/30' :
-            'bg-blue-500/20 text-blue-400 border border-blue-500/30'}`}>
-          {toast.msg}
-        </div>
-      )}
-
-      {/* Diff Modal */}
-      {diffModal && (
-        <div className="fixed inset-0 bg-black/70 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4" onClick={() => setDiffModal(null)}>
-          <div className="bg-surface border border-line rounded-t-xl sm:rounded-control w-full sm:max-w-3xl max-h-[85vh] sm:max-h-[80vh] flex flex-col" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between px-4 py-3 border-b border-line">
-              <span className="text-sm font-medium text-white">{diffModal.file}</span>
-              <button onClick={() => setDiffModal(null)} className="text-muted hover:text-white"><X className="w-4 h-4" /></button>
-            </div>
-            <pre className="flex-1 overflow-auto p-4 text-xs font-mono text-ink whitespace-pre">{diffModal.diff}</pre>
-          </div>
-        </div>
-      )}
-
-      {/* Settings Modal */}
-      {settingsOpen && (
-        <div className="fixed inset-0 bg-black/70 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4" onClick={() => setSettingsOpen(false)}>
-          <div className="bg-surface border border-line rounded-t-xl sm:rounded-control w-full sm:max-w-lg max-h-[90vh] sm:max-h-[80vh] flex flex-col" onClick={e => e.stopPropagation()}>
-            <div className="flex items-center justify-between px-5 py-4 border-b border-line">
-              <h2 className="text-white font-semibold text-base flex items-center gap-2"><Settings className="w-4 h-4 text-accent" /> GitHub Settings</h2>
-              <button onClick={() => setSettingsOpen(false)} className="text-muted hover:text-white"><X className="w-4 h-4" /></button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-5 space-y-6">
-              {/* Identity */}
-              <div>
-                <h3 className="text-white text-sm font-semibold mb-3 flex items-center gap-2"><User className="w-4 h-4 text-accent" /> Git Identity</h3>
-                <div className="space-y-2">
-                  <input value={setupName} onChange={e => setSetupName(e.target.value)} placeholder="Name"
-                    className="w-full bg-canvas border border-line rounded-lg px-3 py-2 text-sm text-white placeholder-dark-500 focus:border-accent outline-none" />
-                  <input value={setupEmail} onChange={e => setSetupEmail(e.target.value)} placeholder="Email"
-                    className="w-full bg-canvas border border-line rounded-lg px-3 py-2 text-sm text-white placeholder-dark-500 focus:border-accent outline-none" />
-                  <button onClick={async () => {
-                    const r = await api('/github/setup', { method: 'POST', body: JSON.stringify({ name: setupName.trim(), email: setupEmail.trim() }) });
-                    if (r.success) showToast('Updated!', 'success'); else showToast('Failed: ' + r.error, 'error');
-                  }} className="px-3 py-2 bg-accent/10 hover:bg-accent/20 text-accent text-xs rounded-lg transition flex items-center gap-1.5 border border-accent/20">
-                    <Save className="w-3.5 h-3.5" /> Update
-                  </button>
-                </div>
-              </div>
-
-              {/* SSH Key */}
-              <div className="border-t border-line pt-4">
-                <h3 className="text-white text-sm font-semibold mb-3 flex items-center gap-2"><Key className="w-4 h-4 text-accent" /> SSH Public Key</h3>
-                <div className="bg-canvas border border-line rounded-lg p-3 font-mono text-xs text-muted break-all max-h-20 overflow-y-auto mb-2">
-                  {sshPublicKey || 'Loading...'}
-                </div>
-                <div className="flex gap-2 flex-wrap">
-                  <button onClick={copyKey} className="px-3 py-1.5 bg-raised hover:bg-raised text-ink text-xs rounded-lg transition flex items-center gap-1.5">
-                    <Copy className="w-3.5 h-3.5" /> Copy
-                  </button>
-                  <button onClick={testConnection} disabled={setupBusy}
-                    className="px-3 py-1.5 bg-accent/10 hover:bg-accent/20 text-accent text-xs rounded-lg transition flex items-center gap-1.5 border border-accent/20 disabled:opacity-50">
-                    {setupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wifi className="w-3.5 h-3.5" />} Test
-                  </button>
-                </div>
-              </div>
-
-              {/* Clone */}
-              <div className="border-t border-line pt-4">
-                <h3 className="text-white text-sm font-semibold mb-3 flex items-center gap-2"><DownloadCloud className="w-4 h-4 text-accent" /> Clone Repository</h3>
-                <div className="space-y-2">
-                  <input value={cloneUrl} onChange={e => setCloneUrl(e.target.value)} placeholder="git@github.com:user/repo.git"
-                    className="w-full bg-canvas border border-line rounded-lg px-3 py-2 text-sm text-white placeholder-dark-500 focus:border-accent outline-none" />
-                  <input value={clonePath} onChange={e => setClonePath(e.target.value)} placeholder="/root/my-project"
-                    className="w-full bg-canvas border border-line rounded-lg px-3 py-2 text-sm text-white placeholder-dark-500 focus:border-accent outline-none" />
-                  <div className="bg-canvas/50 border border-line rounded-lg p-2">
-                    <p className="text-[11px] text-subtle flex items-start gap-1.5">
-                      <Info className="w-3 h-3 shrink-0 mt-0.5" />
-                      Auto-sync will be DISABLED after clone. Enable it manually in the Sync Settings tab after verifying the connection.
-                    </p>
-                  </div>
-                  <button onClick={cloneRepo} disabled={cloneBusy}
-                    className="px-3 py-2 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 text-xs rounded-lg transition flex items-center gap-1.5 border border-emerald-500/20 disabled:opacity-50">
-                    {cloneBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <DownloadCloud className="w-3.5 h-3.5" />} Clone
-                  </button>
-                </div>
-              </div>
-
-              {/* Danger zone */}
-              <div className="border-t border-red-500/20 pt-4">
-                <h3 className="text-red-400 text-sm font-semibold mb-3 flex items-center gap-2"><AlertTriangle className="w-4 h-4" /> Danger Zone</h3>
-                <button onClick={disconnect}
-                  className="px-3 py-2 bg-red-500/10 hover:bg-red-500/20 text-red-400 text-xs rounded-lg transition flex items-center gap-1.5 border border-red-500/20">
-                  <Unlink className="w-3.5 h-3.5" /> Disconnect GitHub
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Sidebar */}
-      <div className={`${mobileShowSidebar ? 'flex' : 'hidden'} lg:flex w-full lg:w-72 flex-shrink-0 bg-surface border border-line rounded-control flex-col overflow-hidden ${mobileShowSidebar && selected ? 'max-h-[50vh] lg:max-h-none' : ''}`}>
-        {/* GitHub status bar */}
-        {ghStatus && ghStatus.github.connected && (
-          <div className="px-4 py-3 border-b border-line flex items-center gap-3">
-            <div className="w-2 h-2 rounded-full bg-emerald-400 flex-shrink-0" />
-            <div className="flex-1 min-w-0">
-              <p className="text-xs font-medium text-ink truncate">Connected to GitHub</p>
-              <p className="text-[11px] text-subtle truncate">@{ghStatus.github.username || 'unknown'}</p>
-            </div>
-            <button onClick={() => setSettingsOpen(true)} className="text-muted hover:text-white transition p-1" title="Settings">
-              <Settings className="w-4 h-4" />
-            </button>
-          </div>
-        )}
-
-        <div className="flex items-center justify-between px-4 py-3 border-b border-line">
-          <div className="flex items-center gap-2 text-muted text-sm font-medium"><FolderGit2 className="w-4 h-4" /> Repositories</div>
-          <button
-            onClick={loadRepos}
-            aria-label="Rescan for repositories"
-            className="text-muted hover:text-white transition"
-          >
-            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-        </div>
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {repos.map(r => {
-            const syncing = syncConfigs[r.path]?.enabled;
-            return (
-              <button key={r.path} onClick={() => selectRepo(r.path)}
-                className={`w-full text-left px-3 py-2.5 rounded-lg transition-all text-sm
-                  ${selected === r.path ? 'bg-accent/10 border border-accent/20 text-white' : 'text-muted hover:bg-raised border border-transparent'}`}>
-                <div className="flex items-center justify-between mb-0.5">
-                  <span className="font-medium flex items-center gap-1.5"><GitBranch className="w-3.5 h-3.5" />{r.path.split('/').pop()}</span>
-                  {<span onClick={async (e) => { e.stopPropagation(); const newConf = { ...(syncConfigs[r.path] || defaultSync), enabled: !syncing }; const res = await api('/sync/config', { method: 'POST', body: JSON.stringify({ repo: r.path, ...newConf }) }); if (!res.error) { showToast(newConf.enabled ? 'Sync enabled' : 'Sync disabled', 'success'); loadRepos(); if (selected === r.path) setSyncConf(newConf); } }}
-                    className={`text-[10px] px-1.5 py-0.5 rounded-full flex items-center gap-1 cursor-pointer transition-all ${syncing ? 'text-emerald-400 bg-emerald-400/10 hover:bg-red-400/10 hover:text-red-400' : 'text-subtle bg-raised hover:bg-emerald-400/10 hover:text-emerald-400'}`}>
-                    {syncing ? <><RefreshCw className="w-2.5 h-2.5 animate-spin" />sync</> : 'off'}</span>}
-                </div>
-                <div className="flex justify-between text-[11px] text-subtle">
-                  <span className="truncate max-w-[140px]">{r.path}</span>
-                  <span className="text-accent font-mono">{r.branch}</span>
-                </div>
-              </button>
-            );
-          })}
-          {repos.length === 0 && (
-            <div className="empty py-10">
-              <GitBranch className="w-7 h-7 text-muted mb-1" />
-              <p className="empty-title">No repositories</p>
-              <p className="empty-sub text-meta">
-                Connect a GitHub account or add a repo on disk to start syncing.
-              </p>
-            </div>
-          )}
-        </div>
-        <div className="px-4 py-3 border-t border-line">
-          <div className="flex items-center gap-2 text-subtle text-[11px] mb-1"><Activity className="w-3 h-3" /> Sync Daemon</div>
-          {(() => { const activeCount = Object.values(syncConfigs).filter(c => c.enabled).length;
-            return syncStatus.running ? (
-              <span className={`text-[11px] ${activeCount > 0 ? 'text-emerald-400' : 'text-muted'}`}>
-                ● {activeCount > 0 ? `Syncing ${activeCount} repo${activeCount > 1 ? 's' : ''}` : 'Idle (no repos enabled)'}
-              </span>
-            ) : <span className="text-[11px] text-red-400">● Stopped</span>;
-          })()}
-        </div>
-      </div>
-
-      {/* Main */}
-      <div className={`flex-1 flex flex-col min-w-0 overflow-hidden ${!mobileShowSidebar ? 'flex' : 'hidden lg:flex'}`}>
-        {!selected ? (
-          <div className="flex-1 empty">
-            <GitBranch className="w-9 h-9 text-muted mb-1" />
-            <p className="empty-title">{repos.length === 0 ? 'Nothing to sync yet' : 'Select a repository'}</p>
-            <p className="empty-sub">
-              {repos.length === 0
-                ? 'Add a repository on the left, then pick it here to view status, commits and sync settings.'
-                : 'Pick a repository from the list to view its status, commits and sync settings.'}
-            </p>
-          </div>
-        ) : (
-          <>
-            {/* Info bar */}
-            <div className="bg-surface border border-line rounded-control px-4 py-3 mb-3">
-              <div className="flex items-center gap-2 mb-1">
-                <button onClick={() => setMobileShowSidebar(true)} className="lg:hidden text-muted hover:text-white transition">
-                  <span className="text-xs">← Repos</span>
-                </button>
-                <h2 className="text-white font-semibold text-sm">{selected.split('/').pop()}</h2>
-              </div>
-              <div className="flex items-center gap-4 text-xs">
-                <span className="flex items-center gap-1 text-accent font-mono"><GitBranch className="w-3 h-3" />{branch}</span>
-                {ahead > 0 && <span className="text-emerald-400">↑ {ahead} ahead</span>}
-                {behind > 0 && <span className="text-amber-400">↓ {behind} behind</span>}
-                {ahead === 0 && behind === 0 && <span className="text-emerald-400">✓ In sync</span>}
-              </div>
-            </div>
-
-            {/* Tabs */}
-            <div className="flex bg-surface border border-line rounded-control overflow-hidden mb-3">
-              {(['changes', 'log', 'branches', 'tags', 'sync'] as const).map(t => (
-                <button key={t} onClick={() => setTab(t)}
-                  className={`flex-1 py-2.5 text-xs font-medium transition-all
-                    ${tab === t ? 'bg-accent/10 text-accent' : 'text-muted hover:text-white hover:bg-raised'}`}>
-                  {t === 'changes' ? 'Changes' : t === 'log' ? 'History' : t === 'branches' ? 'Branches' : t === 'tags' ? 'Tags' : 'Auto-Sync'}
-                </button>
-              ))}
-            </div>
-
-            {/* Tab Content */}
-            <div className="flex-1 overflow-hidden flex flex-col">
-              {tab === 'changes' && (
-                <>
-                  <div className="flex gap-2 mb-3 flex-wrap">
-                    <button onClick={stageAll} className="px-3 py-1.5 bg-raised hover:bg-raised text-ink text-xs rounded-lg transition flex items-center gap-1.5"><GitCommitHorizontal className="w-3.5 h-3.5" /> Stage All</button>
-                    <button onClick={pull} className="px-3 py-1.5 bg-accent/10 hover:bg-accent/20 text-accent text-xs rounded-lg transition flex items-center gap-1.5 border border-accent/20"><Download className="w-3.5 h-3.5" /> Pull</button>
-                    <button onClick={push} className="px-3 py-1.5 bg-accent/10 hover:bg-accent/20 text-accent text-xs rounded-lg transition flex items-center gap-1.5 border border-accent/20"><Upload className="w-3.5 h-3.5" /> Push</button>
-                  </div>
-                  <div className="flex-1 bg-surface border border-line rounded-control overflow-y-auto">
-                    {changes.length === 0 ? (
-                      <div className="text-subtle text-sm text-center py-12">Working tree clean ✨</div>
-                    ) : changes.map((f, i) => (
-                      <div key={i} className="flex items-center gap-3 px-4 py-2.5 border-b border-line last:border-0 text-sm">
-                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${statusColor(f.status)}`}>{statusLabel(f.status)}</span>
-                        <span className="flex-1 font-mono text-xs text-ink truncate">{f.file}</span>
-                        <button onClick={() => viewDiff(f.file)} className="text-muted hover:text-accent transition"><Eye className="w-3.5 h-3.5" /></button>
-                        <button onClick={() => discardFile(f.file)} className="text-muted hover:text-red-400 transition"><Undo2 className="w-3.5 h-3.5" /></button>
-                      </div>
-                    ))}
-                  </div>
-                  {changes.length > 0 && (
-                    <div className="flex gap-2 mt-4">
-                      <button onClick={handleStash} className="px-3 py-2 bg-raised hover:bg-raised text-white text-sm rounded-lg transition flex items-center gap-2">
-                        <Archive className="w-4 h-4" /> Stash Changes
-                      </button>
-                      <button onClick={handleUnstash} className="px-3 py-2 bg-raised hover:bg-raised text-white text-sm rounded-lg transition flex items-center gap-2">
-                        <ArchiveRestore className="w-4 h-4" /> Unstash
-                      </button>
-                    </div>
-                  )}
-                  <div className="flex flex-col sm:flex-row gap-2 mt-3">
-                    <input value={commitMsg} onChange={e => setCommitMsg(e.target.value)} placeholder="Commit message..."
-                      onKeyDown={e => e.key === 'Enter' && commitAndPush()}
-                      className="flex-1 bg-surface border border-line rounded-lg px-3 py-2 text-sm text-white placeholder-dark-500 focus:border-accent outline-none" />
-                    <button onClick={commitAndPush} disabled={loading}
-                      className="px-4 py-2 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20 rounded-lg text-sm font-medium transition flex items-center justify-center gap-1.5 disabled:opacity-50">
-                      <GitCommitHorizontal className="w-4 h-4" /> {loading ? '...' : 'Commit & Push'}
-                    </button>
-                  </div>
-                </>
-              )}
-
-              {tab === 'log' && (
-                <div className="flex-1 bg-surface border border-line rounded-control overflow-y-auto">
-                  {commits.map((c, i) => (
-                    <div key={i} className="flex items-center gap-3 px-4 py-2.5 border-b border-line last:border-0 text-sm">
-                      <span className="text-accent bg-accent/10 px-2 py-0.5 rounded text-[11px] font-mono flex-shrink-0">{c.hash?.substring(0, 7)}</span>
-                      <span className="flex-1 text-ink text-xs truncate">{c.message}</span>
-                      <span className="text-subtle text-[11px] flex-shrink-0">{c.author} · {c.time}</span>
-                    </div>
-                  ))}
-                  {commits.length === 0 && <div className="text-subtle text-sm text-center py-12">No commits</div>}
-                </div>
-              )}
-
-              {tab === 'branches' && (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-white font-semibold text-sm">Branches</h3>
-                    <button onClick={() => setCreateBranchModal(true)} className="px-3 py-2 bg-accent/10 hover:bg-accent/20 text-accent text-sm rounded-lg transition flex items-center gap-1.5">
-                      <GitBranchPlus className="w-4 h-4" /> New Branch
-                    </button>
-                  </div>
-                  <div className="flex-1 overflow-y-auto">
-                    {branches.map(b => (
-                      <div key={b.name} className="flex items-center justify-between p-3 bg-surface border border-line rounded-lg mb-2">
-                        <div className="flex items-center gap-2">
-                          <GitBranch className={`w-4 h-4 ${b.isCurrent ? 'text-accent' : 'text-subtle'}`} />
-                          <span className={`text-sm ${b.isCurrent ? 'text-white font-medium' : 'text-muted'}`}>{b.name}</span>
-                          {b.isCurrent && <span className="px-2 py-0.5 bg-accent/20 text-accent text-xs rounded">current</span>}
-                        </div>
-                        <div className="flex gap-2">
-                          {!b.isCurrent && (
-                            <button onClick={() => handleSwitchBranch(b.name)} className="text-muted hover:text-white transition" title="Switch branch">
-                              <GitCompare className="w-4 h-4" />
-                            </button>
-                          )}
-                          {!b.isCurrent && (
-                            <button onClick={() => handleDeleteBranch(b.name)} className="text-red-400 hover:text-red-300 transition" title="Delete branch">
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="bg-surface border border-line rounded-control p-4 text-sm space-y-2">
-                    <p className="text-muted"><strong className="text-white">Remote:</strong> <span className="font-mono text-xs text-muted">{remoteUrl}</span></p>
-                    {lastCommit && (
-                      <p className="text-muted"><strong className="text-white">Last commit:</strong>{' '}
-                        <span className="text-accent bg-accent/10 px-1.5 py-0.5 rounded text-[11px] font-mono">{lastCommit.hash?.substring(0, 7)}</span>{' '}
-                        {lastCommit.message} <span className="text-subtle text-xs">· {lastCommit.author} · {lastCommit.time}</span>
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {tab === 'tags' && (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-white font-semibold text-sm">Tags</h3>
-                    <button onClick={() => setCreateTagModal(true)} className="px-3 py-2 bg-accent/10 hover:bg-accent/20 text-accent text-sm rounded-lg transition flex items-center gap-1.5">
-                      <Tag className="w-4 h-4" /> New Tag
-                    </button>
-                  </div>
-                  <div className="flex-1 overflow-y-auto">
-                    {tags.length === 0 ? (
-                      <div className="text-subtle text-sm text-center py-12">No tags yet</div>
-                    ) : (
-                      tags.map(tag => (
-                        <div key={tag.name} className="flex items-center justify-between p-3 bg-surface border border-line rounded-lg mb-2">
-                          <div>
-                            <span className="text-white font-medium">{tag.name}</span>
-                            {tag.message && <p className="text-xs text-subtle mt-1">{tag.message}</p>}
-                          </div>
-                          <button onClick={() => handleDeleteTag(tag.name)} className="text-red-400 hover:text-red-300 transition" title="Delete tag">
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {tab === 'sync' && (
-                <div className="space-y-3 overflow-y-auto">
-                  <div className="bg-surface border border-line rounded-control p-4 space-y-4">
-                    <h3 className="text-white text-sm font-semibold flex items-center gap-2"><RefreshCw className="w-4 h-4 text-accent" /> Auto-Sync Settings</h3>
-                    <label className="flex items-center gap-3 cursor-pointer">
-                      <input type="checkbox" checked={syncConf.enabled} onChange={e => { const newConf = { ...syncConf, enabled: e.target.checked }; setSyncConf(newConf); saveSyncSettings(newConf); }} className="w-4 h-4 accent-accent rounded" />
-                      <span className="text-sm text-ink">Enable Auto-Sync</span>
-                    </label>
-                    <div>
-                      <label className="text-xs text-muted mb-1 block">Pull interval (seconds)</label>
-                      <input type="number" value={syncConf.intervalSeconds} onChange={e => setSyncConf({ ...syncConf, intervalSeconds: parseInt(e.target.value) || 30 })}
-                        className="bg-canvas border border-line rounded-lg px-3 py-2 text-sm text-white w-32 outline-none focus:border-accent" min={10} max={3600} />
-                    </div>
-                    <label className="flex items-center gap-3 cursor-pointer">
-                      <input type="checkbox" checked={syncConf.autoPush} onChange={e => setSyncConf({ ...syncConf, autoPush: e.target.checked })} className="w-4 h-4 accent-accent rounded" />
-                      <span className="text-sm text-ink">Auto Push on file change</span>
-                    </label>
-                    <label className="flex items-center gap-3 cursor-pointer">
-                      <input type="checkbox" checked={syncConf.autoPull} onChange={e => setSyncConf({ ...syncConf, autoPull: e.target.checked })} className="w-4 h-4 accent-accent rounded" />
-                      <span className="text-sm text-ink">Auto Pull (periodic)</span>
-                    </label>
-                    <label className="flex items-center gap-3 cursor-pointer">
-                      <input type="checkbox" checked={syncConf.autoResolveConflicts} onChange={e => setSyncConf({ ...syncConf, autoResolveConflicts: e.target.checked })} className="w-4 h-4 accent-accent rounded" />
-                      <span className="text-sm text-ink">Auto-resolve conflicts (keep local)</span>
-                    </label>
-                    <div>
-                      <label className="text-xs text-muted mb-1 block">Commit message template</label>
-                      <input type="text" value={syncConf.commitMessage} onChange={e => setSyncConf({ ...syncConf, commitMessage: e.target.value })}
-                        className="bg-canvas border border-line rounded-lg px-3 py-2 text-sm text-white w-full outline-none focus:border-accent" />
-                    </div>
-                    <div>
-                      <label className="text-xs text-muted mb-1 block">Restart PM2 App on Pull</label>
-                      <select value={syncConf.pm2App || ''} onChange={e => setSyncConf({ ...syncConf, pm2App: e.target.value })}
-                        className="bg-canvas border border-line rounded-lg px-3 py-2 text-sm text-white w-full outline-none focus:border-accent">
-                        <option value="">None</option>
-                        {pm2Apps.map(name => <option key={name} value={name}>{name}</option>)}
-                      </select>
-                      <p className="text-[10px] text-subtle mt-1">Auto-restart this PM2 app when new code is pulled</p>
-                    </div>
-                    <button onClick={() => saveSyncSettings()}
-                      className="px-4 py-2 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20 rounded-lg text-sm font-medium transition flex items-center gap-1.5">
-                      <Save className="w-4 h-4" /> Save Settings
-                    </button>
-                  </div>
-                  <div className="bg-surface border border-line rounded-control p-4">
-                    <h4 className="text-muted text-xs font-medium mb-2">Sync Log</h4>
-                    <pre className="bg-canvas rounded-lg p-3 text-[11px] font-mono text-muted max-h-48 overflow-auto whitespace-pre-wrap">{syncStatus.logs || 'No logs yet'}</pre>
-                  </div>
-                </div>
-              )}
-            </div>
-          </>
-        )}
-      </div>
-
-      {/* Create Branch Modal */}
-      {createBranchModal && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4" onClick={() => setCreateBranchModal(false)}>
-          <div className="bg-surface border border-line rounded-control p-6 w-full max-w-md" onClick={e => e.stopPropagation()}>
-            <h2 className="text-white font-semibold mb-4">Create New Branch</h2>
-            <input value={newBranchName} onChange={e => setNewBranchName(e.target.value)} placeholder="branch-name"
-              className="w-full bg-canvas border border-line rounded-lg px-4 py-2.5 text-sm text-white placeholder-dark-500 focus:border-accent outline-none mb-4" />
-            <div className="flex gap-2">
-              <button onClick={() => setCreateBranchModal(false)} className="flex-1 px-4 py-2 bg-raised hover:bg-raised text-white text-sm rounded-lg transition">Cancel</button>
-              <button onClick={handleCreateBranch} className="flex-1 px-4 py-2 bg-accent hover:bg-accent/80 text-white text-sm rounded-lg transition">Create</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Create Tag Modal */}
-      {createTagModal && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4" onClick={() => setCreateTagModal(false)}>
-          <div className="bg-surface border border-line rounded-control p-6 w-full max-w-md" onClick={e => e.stopPropagation()}>
-            <h2 className="text-white font-semibold mb-4">Create Tag</h2>
-            <input value={newTagName} onChange={e => setNewTagName(e.target.value)} placeholder="v1.0.0"
-              className="w-full bg-canvas border border-line rounded-lg px-4 py-2.5 text-sm text-white placeholder-dark-500 focus:border-accent outline-none mb-3" />
-            <textarea value={newTagMessage} onChange={e => setNewTagMessage(e.target.value)} placeholder="Release notes..."
-              className="w-full bg-canvas border border-line rounded-lg px-4 py-2.5 text-sm text-white placeholder-dark-500 focus:border-accent outline-none mb-4 h-20 resize-none" />
-            <div className="flex gap-2">
-              <button onClick={() => setCreateTagModal(false)} className="flex-1 px-4 py-2 bg-raised hover:bg-raised text-white text-sm rounded-lg transition">Cancel</button>
-              <button onClick={handleCreateTag} className="flex-1 px-4 py-2 bg-accent hover:bg-accent/80 text-white text-sm rounded-lg transition">Create</button>
-            </div>
-          </div>
-        </div>
-      )}
+  if (!ghStatus) return (
+    <div className="page-shell space-y-6">
+      <header className="page-head"><div><h1 className="page-title">Git sync</h1><p className="page-sub">Manage repositories and sync changes on this server</p></div></header>
+      {ghLoading ? <Loading label="Checking GitHub connection" /> : <ErrorState title="Could not load GitHub status" message={ghError || 'No status was returned'} onRetry={() => void checkGHStatus()} />}
     </div>
   );
+  if (!ghStatus.configured) return <div className="space-y-4">{ghError && <div className="page-shell !pb-0"><ErrorState title="Could not refresh GitHub status" message={ghError} onRetry={() => void checkGHStatus()} loading={ghLoading} /></div>}<SetupWizard status={ghStatus} onComplete={() => void checkGHStatus()} /></div>;
+
+  const disabled = !!busy || repoLoading;
+  const statusUnavailable = !!repoErrors.status || !statusKnown;
+  const activeErrors = (Object.entries(repoErrors) as Array<[Resource, string]>).filter(([, message]) => !!message);
+
+  return (
+    <div className="page-shell flex min-h-full flex-col gap-6">
+      <header className="page-head">
+        <div><h1 className="page-title">Git sync</h1><p className="page-sub">Manage repositories and sync changes on this server</p></div>
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="flex items-center gap-2 text-label text-muted"><Github size={16} strokeWidth={1.5} aria-hidden="true" />{ghStatus.github.checked === false ? 'Connection not checked' : ghStatus.github.connected ? `@${ghStatus.github.username || 'connected'}` : 'GitHub not connected'}</span>
+          <button type="button" onClick={() => { setSettingsOpen(true); setSettingsError(null); }} disabled={!!busy} className="btn btn-quiet"><Settings size={16} strokeWidth={1.5} aria-hidden="true" />GitHub settings</button>
+        </div>
+      </header>
+      {ghError && <ErrorState title="GitHub status unavailable" message={ghError} onRetry={() => void checkGHStatus()} loading={ghLoading} />}
+
+      <div className="grid min-w-0 flex-1 items-start gap-6 lg:grid-cols-[240px_minmax(0,1fr)]">
+        <aside className={`card min-w-0 overflow-hidden ${sidebarOpen ? '' : 'hidden lg:block'}`} aria-label="Repositories">
+          <div className="flex items-center justify-between gap-2 border-b border-line p-4">
+            <h2 className="text-body font-medium text-ink">Repositories <span className="ml-2 font-mono text-subtle">{repos.length}</span></h2>
+            <button type="button" onClick={() => void loadRepos()} disabled={reposLoading || !!busy} className="btn-icon" aria-label="Refresh repositories"><RefreshCw size={16} strokeWidth={1.5} className={reposLoading ? 'animate-spin' : ''} aria-hidden="true" /></button>
+          </div>
+          {reposError && <div role="alert" className="p-4 text-label text-danger">{reposError}<button onClick={() => void loadRepos()} disabled={reposLoading} className="btn btn-sm btn-quiet mt-3">Retry</button></div>}
+          {configsError && <p role="alert" className="px-4 py-3 text-label text-warning">Auto-sync indicators unavailable. <button type="button" onClick={() => void loadSyncConfigs()} className="underline underline-offset-4">Retry</button></p>}
+          {reposLoading && !repos.length ? <Loading label="Finding repositories" /> : repos.length === 0 && !reposError ? <div className="p-4 text-body text-muted">No repositories found. Clone one in GitHub settings.</div> : (
+            <div className="max-h-[60vh] overflow-auto p-2">
+              {repos.map(repo => <div key={repo.path} className={`mb-1 flex items-start rounded-control transition-colors ${selected === repo.path ? 'bg-raised' : 'hover:bg-raised/60'}`}>
+                <button type="button" onClick={() => void selectRepo(repo.path)} disabled={!!busy} aria-current={selected === repo.path ? 'true' : undefined}
+                  className={`flex min-w-0 flex-1 items-start gap-3 rounded-control p-3 text-left ${selected === repo.path ? 'text-ink' : 'text-muted'}`}>
+                  <FolderGit2 size={16} strokeWidth={1.5} className={`mt-1 shrink-0 ${selected === repo.path ? 'text-accent' : 'text-subtle'}`} aria-hidden="true" />
+                  <span className="min-w-0 flex-1"><span className="block truncate text-body font-medium">{repoName(repo.path)}</span><span className="mt-1 block truncate font-mono text-label text-subtle" title={repo.path}>{repo.path}</span><span className="mt-2 flex items-center gap-2 text-label text-subtle"><GitBranch size={16} strokeWidth={1.5} aria-hidden="true" />{selected === repo.path ? branch || repo.branch || 'Detached HEAD' : repo.branch || 'Detached HEAD'}</span></span>
+                </button>
+                <button type="button" onClick={() => void toggleRepoSync(repo.path)} disabled={!!busy || repoLoading || !configsLoaded || !!configsError}
+                  aria-pressed={!!syncConfigs[repo.path]?.enabled} aria-label={`${syncConfigs[repo.path]?.enabled ? 'Disable' : 'Enable'} auto-sync for ${repoName(repo.path)}`}
+                  title={syncConfigs[repo.path]?.enabled ? 'Auto-sync enabled' : 'Auto-sync disabled'}
+                  className={`btn-icon mr-2 mt-2 shrink-0 ${syncConfigs[repo.path]?.enabled ? '!text-accent' : ''}`}><Power size={16} strokeWidth={1.5} aria-hidden="true" /></button>
+              </div>)}
+            </div>
+          )}
+          <div className="space-y-2 border-t border-line p-4">
+            <p className="text-label text-muted">Sync daemon</p>
+            <p className={`text-body ${syncStatusError || !syncStatus ? 'text-subtle' : syncStatus.running ? 'text-accent' : 'text-warning'}`}>{syncStatusError || !syncStatus ? 'Status unavailable' : syncStatus.running ? 'Running' : 'Stopped'}{configsLoaded && !configsError ? ` · ${Object.values(syncConfigs).filter(config => config.enabled).length} enabled` : ''}</p>
+          </div>
+        </aside>
+
+        <main className={`min-w-0 space-y-4 ${sidebarOpen ? 'hidden lg:block' : ''}`} aria-label="Repository details">
+          {!selected ? <div className="card empty min-h-[320px]"><FolderGit2 size={16} strokeWidth={1.5} className="text-subtle" aria-hidden="true" /><h2 className="empty-title mt-4">Select a repository</h2><p className="empty-sub">Review changes, branches, tags and sync settings</p></div> : (
+            <>
+              <button type="button" onClick={() => setSidebarOpen(true)} className="btn btn-quiet lg:!hidden"><ArrowLeft size={16} strokeWidth={1.5} aria-hidden="true" />Repositories</button>
+              <section className="card p-4 sm:p-6" aria-busy={repoLoading}>
+                <div className="flex flex-wrap items-start gap-4">
+                  <div className="min-w-0 flex-1"><h2 className="text-xl font-medium text-ink">{repoName(selected)}</h2><p className="mt-2 break-all font-mono text-label text-subtle">{selected}</p></div>
+                  <button type="button" onClick={async () => { if (syncDirty && !await toast.confirm({ title: "Refresh unsaved settings?", description: "Refreshing discards changes to the sync settings.", confirmLabel: "Refresh" })) return; void loadRepository(selected); }} disabled={disabled} className="btn btn-quiet"><RefreshCw size={16} strokeWidth={1.5} className={repoLoading ? 'animate-spin' : ''} aria-hidden="true" />Refresh</button>
+                </div>
+                <div className="mt-4 flex flex-wrap items-center gap-4">
+                  <label className="flex min-w-0 items-center gap-2 text-label text-muted"><GitBranch size={16} strokeWidth={1.5} aria-hidden="true" /><span className="sr-only">Current branch</span>
+                    <select value={branch} onChange={event => void switchBranch(event.target.value)} disabled={disabled || !!repoErrors.branches || !branches.length}
+                      className="field !w-auto max-w-full font-mono !text-label">
+                      {!branches.some(item => item.name === branch) && <option value={branch}>{branch || 'Detached HEAD'}</option>}
+                      {branches.filter(item => !item.isRemote).map(item => <option key={item.name} value={item.name}>{item.name}</option>)}
+                    </select>
+                  </label>
+                  {statusUnavailable ? <span className="text-label text-subtle">Working tree status unavailable</span> : <span className={`text-label ${ahead || behind ? 'text-muted' : 'text-accent'}`}>{ahead > 0 && `${ahead} ahead`}{ahead > 0 && behind > 0 && ' · '}{behind > 0 && `${behind} behind`}{!ahead && !behind && 'No divergence reported'}</span>}
+                </div>
+                {remoteUrl && <p className="mt-4 break-all font-mono text-label text-muted">{remoteUrl}</p>}
+                {lastCommit?.message && <p className="mt-3 truncate text-body text-muted" title={lastCommit.message}><span className="mr-2 font-mono text-label text-subtle">{lastCommit.hash?.slice(0, 7)}</span>{lastCommit.message}</p>}
+              </section>
+
+              <div className="card flex overflow-x-auto p-1" role="tablist" aria-label="Repository sections">
+                {tabs.map((item, index) => <button key={item.key} id={`git-tab-${item.key}`} type="button" role="tab" aria-selected={tab === item.key}
+                  aria-controls={`git-panel-${item.key}`} tabIndex={tab === item.key ? 0 : -1}
+                  onClick={() => setTab(item.key)} onKeyDown={event => {
+                    let next = index;
+                    if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+                    else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
+                    else if (event.key === 'Home') next = 0;
+                    else if (event.key === 'End') next = tabs.length - 1;
+                    else return;
+                    event.preventDefault(); setTab(tabs[next].key); document.getElementById(`git-tab-${tabs[next].key}`)?.focus();
+                  }} className={`min-h-10 flex-1 whitespace-nowrap rounded-control px-4 text-body transition-colors ${tab === item.key ? 'bg-raised text-ink' : 'text-muted hover:bg-raised/50 hover:text-ink'}`}>{item.label}</button>)}
+              </div>
+
+              {activeErrors.length > 0 && <div role="alert" className="card space-y-3 border-danger/25 p-4"><p className="text-body font-medium text-ink">Some repository data could not be loaded</p>{activeErrors.map(([key, message]) => <p key={key} className="text-body text-muted"><span className="font-medium text-ink">{resourceNames[key]}: </span>{message}</p>)}<button onClick={() => void loadRepository(selected)} disabled={disabled} className="btn btn-sm btn-quiet">Retry repository</button></div>}
+              {busy && <p role="status" className="flex items-center gap-2 text-body text-muted"><Loader2 size={16} strokeWidth={1.5} className="animate-spin" aria-hidden="true" />{busy}…</p>}
+
+              <section id={`git-panel-${tab}`} role="tabpanel" tabIndex={0} aria-labelledby={`git-tab-${tab}`} className="min-w-0 space-y-4" aria-busy={repoLoading}>
+                {repoLoading ? <Loading label="Loading repository" /> : (
+                  <>
+                    {tab === 'changes' && (
+                      <>
+                        <div className="flex flex-wrap gap-2">
+                          <button onClick={() => void runRepoAction('Stage files', async repo => { await gitPost('/stage', { repo, files: ['.'] }); return 'All files staged'; })} disabled={disabled || statusUnavailable || !changes.length} className="btn btn-quiet"><GitCommitHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />Stage all</button>
+                          <button onClick={() => void runRepoAction('Pull', async repo => { await gitPost('/pull', { repo }); return 'Changes pulled'; })} disabled={disabled} className="btn btn-quiet"><Download size={16} strokeWidth={1.5} aria-hidden="true" />Pull</button>
+                          <button onClick={() => void runRepoAction('Push', async repo => { await gitPost('/push', { repo }); return 'Changes pushed'; })} disabled={disabled} className="btn btn-quiet"><Upload size={16} strokeWidth={1.5} aria-hidden="true" />Push</button>
+                        </div>
+                        <div className="card overflow-hidden">
+                          <div className="border-b border-line px-4 py-3 text-label text-muted">Working tree <span className="ml-2 font-mono text-subtle">{statusUnavailable ? 'Unknown' : `${changes.length} ${changes.length === 1 ? 'change' : 'changes'}`}</span></div>
+                          {statusUnavailable ? <div className="p-8 text-body text-muted">Retry the working tree status to see current changes</div> : changes.length === 0 ? <div className="empty py-12"><p className="empty-title">Working tree clean</p><p className="empty-sub">There are no uncommitted changes</p></div> : <div className="max-h-[480px] overflow-auto divide-y divide-line">{changes.map((file, index) => <div key={`${file.file}-${index}`} className="flex min-w-0 items-center gap-3 p-4">
+                            <span className={`shrink-0 rounded px-2 py-1 font-mono text-label ${changeTone(file.status)}`}>{changeLabel(file.status)}</span>
+                            <span className="min-w-0 flex-1 truncate font-mono text-label text-ink" title={file.file}>{file.file}</span>
+                            <button type="button" onClick={() => void viewDiff(file.file)} className="btn-icon" aria-label={`View diff for ${file.file}`} title="View diff"><Eye size={16} strokeWidth={1.5} aria-hidden="true" /></button>
+                            <button type="button" onClick={() => void discardFile(file.file)} disabled={disabled} className="btn-icon hover:!text-danger" aria-label={`Discard changes to ${file.file}`} title="Discard changes"><Undo2 size={16} strokeWidth={1.5} aria-hidden="true" /></button>
+                          </div>)}</div>}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button onClick={() => void runRepoAction('Stash changes', async repo => { const data = await gitPost<{ stashed: boolean; message?: string }>('/stash', { repo, message: 'WIP' }); return data.stashed ? 'Changes stashed' : data.message || 'No changes to stash'; })} disabled={disabled || statusUnavailable || !changes.length} className="btn btn-quiet"><Archive size={16} strokeWidth={1.5} aria-hidden="true" />Stash changes</button>
+                          <button onClick={() => void runRepoAction('Restore stash', async repo => { await gitPost('/stash/pop', { repo }); return 'Latest stash restored'; })} disabled={disabled} className="btn btn-quiet"><ArchiveRestore size={16} strokeWidth={1.5} aria-hidden="true" />Unstash</button>
+                        </div>
+                        <form className="card space-y-4 p-4" onSubmit={event => { event.preventDefault(); void commitAndPush(); }}>
+                          <div><label htmlFor="git-commit-message" className="mb-2 block text-label text-muted">Commit message</label><input id="git-commit-message" value={commitMsg} onChange={event => setCommitMsg(event.target.value)} placeholder="Describe the changes" required disabled={disabled} className="field" /></div>
+                          <div className="flex flex-wrap items-center justify-between gap-4"><p className="text-label text-subtle">Stages all working tree changes, creates a commit, then pushes</p><button type="submit" disabled={disabled || statusUnavailable || !changes.length || !commitMsg.trim()} className="btn btn-primary"><Upload size={16} strokeWidth={1.5} aria-hidden="true" />Commit and push</button></div>
+                        </form>
+                      </>
+                    )}
+
+                    {tab === 'log' && <div className="card overflow-hidden">{repoErrors.log ? <p className="p-8 text-body text-muted">History unavailable</p> : !commits.length ? <div className="empty py-12"><p className="empty-title">No commits yet</p><p className="empty-sub">Commits will appear here after they are created</p></div> : <ol className="divide-y divide-line">{commits.map(commit => <li key={commit.hash} className="flex items-start gap-4 p-4"><GitCommitHorizontal size={16} strokeWidth={1.5} className="mt-1 shrink-0 text-subtle" aria-hidden="true" /><div className="min-w-0 flex-1"><p className="break-words text-body text-ink">{commit.message}</p><p className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-label text-subtle"><span className="font-mono">{commit.hash.slice(0, 7)}</span><span>{commit.author}</span><span>{commit.time}</span></p></div></li>)}</ol>}</div>}
+
+                    {tab === 'branches' && <>
+                      <div className="flex justify-end"><button onClick={() => setCreateBranchModal(true)} disabled={disabled} className="btn btn-primary"><GitBranchPlus size={16} strokeWidth={1.5} aria-hidden="true" />New branch</button></div>
+                      <div className="card overflow-hidden">{repoErrors.branches ? <p className="p-8 text-body text-muted">Branch list unavailable</p> : !branches.length ? <div className="empty py-12"><p className="empty-title">No branches found</p></div> : <ul className="divide-y divide-line">{branches.map(item => <li key={`${item.isRemote}-${item.name}`} className="flex flex-wrap items-center gap-3 p-4"><GitBranch size={16} strokeWidth={1.5} className={item.isCurrent ? 'text-accent' : 'text-subtle'} aria-hidden="true" /><span className="min-w-0 flex-1 break-all font-mono text-body text-ink">{item.name}</span>{item.isCurrent ? <span className="text-label text-accent">Current</span> : <><button onClick={() => void switchBranch(item.name)} disabled={disabled} className="btn btn-sm btn-quiet">Switch<ArrowRight size={16} strokeWidth={1.5} aria-hidden="true" /></button>{!item.isRemote && <button onClick={() => void deleteBranch(item.name)} disabled={disabled} className="btn-icon hover:!text-danger" aria-label={`Delete branch ${item.name}`}><Trash2 size={16} strokeWidth={1.5} aria-hidden="true" /></button>}</>}</li>)}</ul>}</div>
+                    </>}
+
+                    {tab === 'tags' && <>
+                      <div className="flex justify-end"><button onClick={() => setCreateTagModal(true)} disabled={disabled} className="btn btn-primary"><Tag size={16} strokeWidth={1.5} aria-hidden="true" />New tag</button></div>
+                      <div className="card overflow-hidden">{repoErrors.tags ? <p className="p-8 text-body text-muted">Tag list unavailable</p> : !tags.length ? <div className="empty py-12"><p className="empty-title">No tags yet</p><p className="empty-sub">Tag a commit to mark a release</p></div> : <ul className="divide-y divide-line">{tags.map(item => <li key={item.name} className="flex items-start gap-3 p-4"><Tag size={16} strokeWidth={1.5} className="mt-1 shrink-0 text-subtle" aria-hidden="true" /><div className="min-w-0 flex-1"><p className="break-all font-mono text-body text-ink">{item.name}</p>{item.message && <p className="mt-1 break-words text-body text-muted">{item.message}</p>}</div><button onClick={() => void deleteTag(item.name)} disabled={disabled} className="btn-icon hover:!text-danger" aria-label={`Delete tag ${item.name}`}><Trash2 size={16} strokeWidth={1.5} aria-hidden="true" /></button></li>)}</ul>}</div>
+                    </>}
+
+                    {tab === 'sync' && <>
+                      <form className="card space-y-6 p-4 sm:p-6" onSubmit={event => { event.preventDefault(); void saveSyncSettings(); }}>
+                        <div className="flex items-start justify-between gap-4"><div><h3 className="text-base font-medium text-ink">Auto-sync</h3><p className="mt-2 text-body text-muted">Commit, pull and push this repository on a schedule</p></div><label className="flex shrink-0 items-center gap-2 text-body text-ink"><input type="checkbox" checked={syncConf.enabled} onChange={event => updateSync({ enabled: event.target.checked })} disabled={disabled || !!repoErrors.sync} className="h-4 w-4 accent-accent" />Enabled</label></div>
+                        {repoErrors.sync ? <p className="text-body text-muted">Retry loading sync settings before editing this configuration</p> : <>
+                          <div><label htmlFor="git-sync-interval" className="mb-2 block text-label text-muted">Sync interval (seconds)</label><input id="git-sync-interval" type="number" min={5} max={86400} step={1} value={Number.isNaN(syncConf.intervalSeconds) ? '' : syncConf.intervalSeconds} onChange={event => updateSync({ intervalSeconds: event.target.value === '' ? NaN : Number(event.target.value) })} required disabled={disabled} className="field max-w-xs font-mono" /><p className="mt-2 text-label text-subtle">From 5 seconds to 24 hours</p></div>
+                          <div className="space-y-4">
+                            <SyncCheck label="Auto-push" description="Push local commits to the remote after each sync" checked={syncConf.autoPush} disabled={disabled} onChange={value => updateSync({ autoPush: value })} />
+                            <SyncCheck label="Auto-pull" description="Pull remote changes using fast-forward updates" checked={syncConf.autoPull} disabled={disabled} onChange={value => updateSync({ autoPull: value })} />
+                            <SyncCheck label="Retry rejected pushes after a fast-forward pull" description="If a push is rejected, try pulling without rewriting history, then push again. Diverged branches and unresolved conflicts pause sync for manual review. Local commits and remote history are preserved." checked={syncConf.autoResolveConflicts} disabled={disabled} onChange={value => updateSync({ autoResolveConflicts: value })} />
+                          </div>
+                          <div><label htmlFor="git-sync-commit" className="mb-2 block text-label text-muted">Commit message template</label><input id="git-sync-commit" value={syncConf.commitMessage} onChange={event => updateSync({ commitMessage: event.target.value })} required disabled={disabled} className="field font-mono" /><p className="mt-2 text-label text-subtle">Use {'{timestamp}'} for the sync time</p></div>
+                          <div className="rounded-control border border-line bg-canvas p-4 space-y-3"><label htmlFor="git-sync-pm2" className="block text-label text-muted">Restart a PM2 app after sync</label><select id="git-sync-pm2" value={syncConf.pm2App || ''} onChange={event => updateSync({ pm2App: event.target.value })} disabled={disabled || !!pm2Error} className="field"><option value="">Do not restart an app</option>{syncConf.pm2App && !pm2Apps.includes(syncConf.pm2App) && <option value={syncConf.pm2App}>{syncConf.pm2App} (unavailable)</option>}{pm2Apps.map(name => <option key={name} value={name}>{name}</option>)}</select><p className="text-label text-subtle">The selected app is restarted when sync changes this repository</p>{pm2Error && <p role="alert" className="text-label text-warning">Could not load PM2 apps: {pm2Error} <button type="button" onClick={() => void loadPm2Apps()} className="underline underline-offset-4">Retry</button></p>}{syncConf.pm2App && <button type="button" onClick={() => void runRepoAction('Restart PM2 app', async () => { await apiPost('/api/pm2/restart', { name_or_id: syncConf.pm2App }); return `${syncConf.pm2App} restarted`; }, false)} disabled={disabled} className="btn btn-sm btn-quiet"><RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />Restart app now</button>}</div>
+                          <div className="flex flex-wrap items-center justify-between gap-4"><p className="text-label text-subtle" aria-live="polite">{syncDirty ? 'Unsaved changes' : 'Settings saved'}{syncConf.enabled && !syncStatus?.running ? ' · Sync daemon is not running' : ''}</p><button type="submit" disabled={disabled || !validInterval || !syncConf.commitMessage.trim()} className="btn btn-primary"><Save size={16} strokeWidth={1.5} aria-hidden="true" />Save sync settings</button></div>
+                        </>}
+                      </form>
+                      <section className="card overflow-hidden" aria-label="Sync daemon status"><div className="flex flex-wrap items-center gap-3 border-b border-line p-4"><Activity size={16} strokeWidth={1.5} className="text-subtle" aria-hidden="true" /><h3 className="text-body font-medium text-ink">Sync daemon</h3><span className={`text-label ${syncStatusError || !syncStatus ? 'text-subtle' : syncStatus.running ? 'text-accent' : 'text-warning'}`}>{syncStatusError || !syncStatus ? 'Status unavailable' : syncStatus.running ? 'Running' : 'Stopped'}{syncStatus?.running && syncStatus.pid ? ` · PID ${syncStatus.pid}` : ''}</span><button type="button" onClick={() => void loadSyncStatus()} className="btn-icon ml-auto" aria-label="Refresh sync daemon status"><RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" /></button></div>{syncStatusError && <p role="alert" className="p-4 text-body text-danger">{syncStatusError}</p>}{syncStatus?.lastError && <p role="alert" className="border-b border-line p-4 text-body text-warning">Last sync error: {syncStatus.lastError}</p>}<pre tabIndex={0} className="max-h-64 overflow-auto whitespace-pre-wrap break-all bg-canvas p-4 font-mono text-label text-muted">{syncStatus?.logs || (syncStatusError ? 'Logs unavailable' : 'No sync logs yet')}</pre></section>
+                    </>}
+                  </>
+                )}
+              </section>
+            </>
+          )}
+        </main>
+      </div>
+
+      {settingsOpen && <Modal title="GitHub settings" description="Identity, SSH access and repository setup for this server" onClose={() => { if (!busy) setSettingsOpen(false); }} className="max-w-2xl"><div className="px-6 pb-6 space-y-6" aria-busy={!!busy}>
+        {settingsError && <p role="alert" className="rounded-control border border-danger/25 p-4 text-body text-danger">{settingsError}</p>}
+        <form className="space-y-4" onSubmit={event => { event.preventDefault(); void runSettingsAction('Save identity', async () => { await gitPost('/github/setup', { name: setupName.trim(), email: setupEmail.trim() }); toast.success({ title: 'Git identity saved' }); await checkGHStatus(); }); }}><h3 className="text-base font-medium text-ink">Git identity</h3><div><label htmlFor="git-settings-name" className="mb-2 block text-label text-muted">Full name</label><input id="git-settings-name" value={setupName} onChange={event => setSetupName(event.target.value)} required autoComplete="name" disabled={!!busy} className="field" /></div><div><label htmlFor="git-settings-email" className="mb-2 block text-label text-muted">Email</label><input id="git-settings-email" type="email" value={setupEmail} onChange={event => setSetupEmail(event.target.value)} required autoComplete="email" disabled={!!busy} className="field" /></div><button type="submit" disabled={!!busy || !setupName.trim() || !setupEmail.trim()} className="btn btn-quiet"><Save size={16} strokeWidth={1.5} aria-hidden="true" />Save identity</button></form>
+        <section className="space-y-4 border-t border-line pt-6"><h3 className="text-base font-medium text-ink">SSH public key</h3>{ghStatus.sshKey.publicKey ? <><pre tabIndex={0} className="max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-control border border-line bg-canvas p-4 font-mono text-label text-muted select-all">{ghStatus.sshKey.publicKey}</pre><button type="button" onClick={() => void runSettingsAction('Copy public key', async () => { await copyPublicKey(ghStatus.sshKey.publicKey || ''); toast.success({ title: 'Public key copied' }); })} disabled={!!busy} className="btn btn-quiet"><Copy size={16} strokeWidth={1.5} aria-hidden="true" />Copy public key</button></> : <p className="text-body text-muted">No public key is available</p>}<button type="button" onClick={() => void runSettingsAction('Test connection', async () => { const data = await gitPost<{ connected: boolean; username?: string }>('/github/test-connection'); if (!data.connected) throw new Error('GitHub did not accept this server’s SSH key'); toast.success({ title: `Connected as @${data.username || 'configured account'}` }); await checkGHStatus(); })} disabled={!!busy} className="btn btn-quiet"><Wifi size={16} strokeWidth={1.5} aria-hidden="true" />Test connection</button></section>
+        <form className="space-y-4 border-t border-line pt-6" onSubmit={event => { event.preventDefault(); void runSettingsAction('Clone repository', async () => { await gitPost('/github/clone', { url: cloneUrl.trim(), path: clonePath.trim() }); setCloneUrl(''); setClonePath(''); toast.success({ title: 'Repository cloned' }); await loadRepos(); }); }}><h3 className="text-base font-medium text-ink">Clone a repository</h3><div><label htmlFor="git-clone-url" className="mb-2 block text-label text-muted">Repository URL</label><input id="git-clone-url" value={cloneUrl} onChange={event => setCloneUrl(event.target.value)} placeholder="git@github.com:owner/repository.git" required disabled={!!busy} className="field font-mono" /></div><div><label htmlFor="git-clone-path" className="mb-2 block text-label text-muted">Destination path</label><input id="git-clone-path" value={clonePath} onChange={event => setClonePath(event.target.value)} placeholder="/srv/projects/repository" required disabled={!!busy} className="field font-mono" /></div><button type="submit" disabled={!!busy || !cloneUrl.trim() || !clonePath.trim()} className="btn btn-quiet"><Download size={16} strokeWidth={1.5} aria-hidden="true" />Clone repository</button></form>
+        <section className="space-y-3 border-t border-line pt-6"><h3 className="text-base font-medium text-ink">Disconnect this server</h3><p className="text-body text-muted">Clear this panel’s GitHub connection state. Shared SSH keys, global Git identity, repositories and files are preserved.</p><button type="button" disabled={!!busy} className="btn btn-danger" onClick={async () => { if (!await toast.confirm({ title: 'Disconnect GitHub?', description: 'This clears the panel’s GitHub connection state. Shared SSH keys, global Git identity, repositories and files are preserved.', confirmLabel: 'Disconnect', danger: true })) return; await runSettingsAction('Disconnect GitHub', async () => { await gitPost('/github/disconnect'); setSyncDirty(false); setSettingsOpen(false); selectedRef.current = null; repositoryController.current?.abort(); selection.current += 1; setSelected(null); await checkGHStatus(); toast.success({ title: 'GitHub disconnected' }); }); }}><Unlink size={16} strokeWidth={1.5} aria-hidden="true" />Disconnect GitHub</button></section>
+        {busy && <p role="status" className="text-body text-muted">{busy}…</p>}
+      </div></Modal>}
+
+      {diffModal && <Modal title="File diff" description={diffModal.file} onClose={() => { diffRequest.current += 1; setDiffModal(null); }} className="max-w-4xl"><div className="px-6 pb-6">{diffModal.loading ? <Loading label="Loading diff" /> : diffModal.error ? <ErrorState title="Could not load diff" message={diffModal.error} onRetry={() => void viewDiff(diffModal.file)} /> : <pre tabIndex={0} className="max-h-[60vh] overflow-auto rounded-control border border-line bg-canvas p-4 font-mono text-label text-muted">{diffModal.diff.split('\n').map((line, index) => <span key={index} className={`block min-h-4 ${line.startsWith('+') && !line.startsWith('+++') ? 'text-accent' : line.startsWith('-') && !line.startsWith('---') ? 'text-danger' : ''}`}>{line || ' '}</span>)}</pre>}</div></Modal>}
+
+      {createBranchModal && <Modal title="Create branch" description="Create a new local branch and switch to it" onClose={() => { if (!busy) setCreateBranchModal(false); }} initialFocusRef={branchInputRef} className="max-w-lg"><form className="px-6 pb-6 space-y-4" onSubmit={async event => { event.preventDefault(); if (!newBranchName.trim()) return; const name = newBranchName.trim(); if (await runRepoAction('Create branch', async repo => { await gitPost('/branch/create', { repo, name }); return `Created branch ${name}`; })) { setNewBranchName(''); setCreateBranchModal(false); } }}><div><label htmlFor="git-new-branch" className="mb-2 block text-label text-muted">Branch name</label><input ref={branchInputRef} id="git-new-branch" value={newBranchName} onChange={event => setNewBranchName(event.target.value)} placeholder="feature/change-name" required disabled={!!busy} className="field font-mono" /></div><div className="flex justify-end gap-2"><button type="button" onClick={() => setCreateBranchModal(false)} disabled={!!busy} className="btn btn-quiet">Cancel</button><button type="submit" disabled={!!busy || !newBranchName.trim()} className="btn btn-primary">{busy ? 'Creating…' : 'Create branch'}</button></div></form></Modal>}
+      {createTagModal && <Modal title="Create tag" description="Tag the current commit in this repository" onClose={() => { if (!busy) setCreateTagModal(false); }} initialFocusRef={tagInputRef} className="max-w-lg"><form className="px-6 pb-6 space-y-4" onSubmit={async event => { event.preventDefault(); if (!newTagName.trim()) return; const name = newTagName.trim(); if (await runRepoAction('Create tag', async repo => { await gitPost('/tag/create', { repo, name, message: newTagMessage.trim() }); return `Created tag ${name}`; })) { setNewTagName(''); setNewTagMessage(''); setCreateTagModal(false); } }}><div><label htmlFor="git-new-tag" className="mb-2 block text-label text-muted">Tag name</label><input ref={tagInputRef} id="git-new-tag" value={newTagName} onChange={event => setNewTagName(event.target.value)} placeholder="v1.0.0" required disabled={!!busy} className="field font-mono" /></div><div><label htmlFor="git-new-tag-message" className="mb-2 block text-label text-muted">Message (optional)</label><textarea id="git-new-tag-message" value={newTagMessage} onChange={event => setNewTagMessage(event.target.value)} placeholder="Release notes" rows={3} disabled={!!busy} className="field resize-y" /></div><div className="flex justify-end gap-2"><button type="button" onClick={() => setCreateTagModal(false)} disabled={!!busy} className="btn btn-quiet">Cancel</button><button type="submit" disabled={!!busy || !newTagName.trim()} className="btn btn-primary">{busy ? 'Creating…' : 'Create tag'}</button></div></form></Modal>}
+    </div>
+  );
+}
+
+function Loading({ label }: { label: string }) {
+  return <div role="status" className="flex items-center justify-center gap-3 p-8 text-body text-muted"><Loader2 size={16} strokeWidth={1.5} className="animate-spin" aria-hidden="true" />{label}…</div>;
+}
+function ErrorState({ title, message, onRetry, loading = false }: { title: string; message: string; onRetry: () => void; loading?: boolean }) {
+  return <div role="alert" className="card flex flex-wrap items-start gap-3 p-4"><AlertTriangle size={16} strokeWidth={1.5} className="mt-1 shrink-0 text-danger" aria-hidden="true" /><div className="min-w-0 flex-1"><p className="text-body font-medium text-ink">{title}</p><p className="mt-2 break-words text-body text-muted">{message}</p></div><button type="button" onClick={onRetry} disabled={loading} className="btn btn-sm btn-quiet">Retry</button></div>;
+}
+function SyncCheck({ label, description, checked, disabled, onChange }: { label: string; description: string; checked: boolean; disabled: boolean; onChange: (value: boolean) => void }) {
+  return <label className="flex cursor-pointer items-start gap-3"><input type="checkbox" checked={checked} onChange={event => onChange(event.target.checked)} disabled={disabled} className="mt-1 h-4 w-4 shrink-0 accent-accent" /><span><span className="block text-body font-medium text-ink">{label}</span><span className="mt-1 block text-body text-muted">{description}</span></span></label>;
+}
+function changeLabel(status: string): string {
+  if (status.includes('?')) return 'New';
+  if (status.includes('U')) return 'Conflict';
+  if (status.includes('D')) return 'Deleted';
+  if (status.includes('A')) return 'Added';
+  if (status.includes('R')) return 'Renamed';
+  if (status.includes('M')) return 'Modified';
+  return status.trim() || 'Changed';
+}
+function changeTone(status: string): string {
+  if (status.includes('U') || status.includes('D')) return 'bg-danger/10 text-danger';
+  if (status.includes('?') || status.includes('A')) return 'bg-accent/10 text-accent';
+  if (status.includes('M')) return 'bg-warning/10 text-warning';
+  return 'bg-raised text-muted';
 }

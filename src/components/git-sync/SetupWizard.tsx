@@ -1,193 +1,164 @@
-import React, { useState } from 'react';
-import { User, Mail, Key, Github, ArrowRight, Loader2, Save, CheckCircle, XCircle, Wifi, WifiOff, ExternalLink, Copy, RefreshCw } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { ArrowLeft, ArrowRight, Check, CheckCircle2, Copy, ExternalLink, Key, Loader2, RefreshCw, Save, Wifi } from 'lucide-react';
+import { useToast } from '../../lib/toast';
+import { copyPublicKey, errorMessage, gitPost, type GHStatus } from './model';
 
-interface SetupWizardProps {
-  onComplete: () => void;
-  api: (endpoint: string, options?: RequestInit) => Promise<any>;
-  showToast: (msg: string, type: string) => void;
-}
+interface Props { status: GHStatus; onComplete: () => void }
 
-export default function SetupWizard({ onComplete, api, showToast }: SetupWizardProps) {
-  const [step, setStep] = useState(1);
-  const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [publicKey, setPublicKey] = useState('');
-  const [loading, setLoading] = useState(false);
+const steps = ['Git identity', 'SSH key', 'Verify connection'];
+
+export default function SetupWizard({ status, onComplete }: Props) {
+  const toast = useToast();
+  const [step, setStep] = useState(status.gitUser.name && status.gitUser.email ? status.sshKey.exists ? 3 : 2 : 1);
+  const [name, setName] = useState(status.gitUser.name || '');
+  const [email, setEmail] = useState(status.gitUser.email || '');
+  const [publicKey, setPublicKey] = useState(status.sshKey.publicKey || '');
+  const [accessMode, setAccessMode] = useState<'full' | 'deploy'>('full');
+  const [deployRepo, setDeployRepo] = useState('');
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [verificationRequired, setVerificationRequired] = useState(!status.github.connected);
+  const [connectionChecked, setConnectionChecked] = useState(status.github.disconnected ? false : status.github.checked ?? false);
   const [testResult, setTestResult] = useState<{ connected: boolean; username?: string; error?: string } | null>(null);
+  const lock = useRef(false);
 
-  const saveIdentity = async () => {
-    if (!name.trim() || !email.trim()) { showToast('Enter both name and email', 'error'); return; }
-    setLoading(true);
-    try {
-      const r = await api('/github/setup', { method: 'POST', body: JSON.stringify({ name: name.trim(), email: email.trim() }) });
-      if (r.success) { showToast('Identity saved!', 'success'); setStep(2); }
-      else showToast('Failed: ' + r.error, 'error');
-    } catch (e: any) { showToast('Failed: ' + e.message, 'error'); }
-    setLoading(false);
+  const run = async (label: string, action: () => Promise<void>) => {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(label);
+    setError(null);
+    try { await action(); }
+    catch (e: unknown) { setError(errorMessage(e)); }
+    finally { lock.current = false; setBusy(''); }
   };
 
-  const generateKey = async () => {
-    setLoading(true);
-    try {
-      const r = await api('/github/generate-key', { method: 'POST', body: JSON.stringify({ email, force: false }) });
-      if (r.success) { setPublicKey(r.publicKey); showToast('SSH key generated!', 'success'); }
-      else showToast('Failed: ' + r.error, 'error');
-    } catch (e: any) { showToast('Failed: ' + e.message, 'error'); }
-    setLoading(false);
-  };
-
-  const testConnection = async () => {
-    setLoading(true);
-    setTestResult(null);
-    try {
-      const r = await api('/github/test-connection', { method: 'POST' });
-      setTestResult(r);
-      if (r.connected) { showToast(`Connected as @${r.username}!`, 'success'); }
-      else showToast('Connection failed', 'error');
-    } catch (e: any) { showToast('Failed: ' + e.message, 'error'); }
-    setLoading(false);
-  };
-
-  const copyKey = () => {
-    if (!publicKey) return;
-    navigator.clipboard.writeText(publicKey).then(() => showToast('Copied!', 'success')).catch(() => {
-      const ta = document.createElement('textarea');
-      ta.value = publicKey;
-      ta.style.position = 'fixed';
-      ta.style.left = '-9999px';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      showToast('Copied!', 'success');
+  const generateKey = async (force = false) => {
+    if (force && !await toast.confirm({ title: 'Replace the SSH key?', description: 'This replaces the server’s shared SSH key. Other services using this key may lose access. Add the new public key to GitHub and any other services that use it before syncing again.', confirmLabel: 'Replace key', danger: true })) return;
+    await run('key', async () => {
+      const data = await gitPost<{ publicKey: string }>('/github/generate-key', { email, force });
+      setPublicKey(data.publicKey);
+      setTestResult(null);
+      setConnectionChecked(false);
+      setVerificationRequired(true);
+      toast.success({ title: 'SSH key generated' });
     });
   };
 
+  const connected = testResult ? testResult.connected : !status.github.disconnected && !verificationRequired && status.github.connected;
+  const disconnected = status.github.disconnected && !connectionChecked;
+  const deployValid = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(deployRepo.trim());
+
   return (
-    <div className="h-full overflow-y-auto p-4 lg:p-8">
-      <div className="max-w-xl mx-auto">
-        {/* Header */}
-        <div className="text-center mb-8">
-          <div className="inline-flex items-center justify-center w-16 h-16 rounded-card bg-accent/10 border border-accent/20 mb-4">
-            <Github className="w-8 h-8 text-accent" />
-          </div>
-          <h1 className="text-2xl font-bold text-white mb-2">Connect to GitHub</h1>
-          <p className="text-muted text-sm">Set up Git and SSH to sync your repositories</p>
+    <div className="page-shell space-y-6">
+      <header className="page-head">
+        <div>
+          <h1 className="page-title">Connect to GitHub</h1>
+          <p className="page-sub">Set up Git identity and SSH access for this server</p>
         </div>
+      </header>
 
-        {/* Progress */}
-        <div className="flex items-center justify-center gap-2 mb-8">
-          {[1, 2].map(s => (
-            <React.Fragment key={s}>
-              <div className={`w-10 h-10 rounded-full flex items-center justify-center text-sm font-semibold transition-all
-                ${step > s ? 'bg-emerald-500 text-white' : step === s ? 'bg-accent text-white' : 'bg-raised text-subtle'}`}>
-                {step > s ? <CheckCircle className="w-5 h-5" /> : s}
-              </div>
-              {s < 2 && <div className={`w-12 h-0.5 rounded transition-all ${step > s ? 'bg-emerald-500' : 'bg-raised'}`} />}
-            </React.Fragment>
-          ))}
-        </div>
-
-        {/* Step 1: Identity */}
-        {step === 1 && (
-          <div className="bg-surface border border-line rounded-control p-6">
-            <h2 className="text-white font-semibold mb-4 flex items-center gap-2"><User className="w-5 h-5 text-accent" /> Git Identity</h2>
-            <div className="space-y-4">
-              <div>
-                <label className="text-xs text-muted mb-1.5 block">Full Name</label>
-                <input value={name} onChange={e => setName(e.target.value)} placeholder="Your name"
-                  className="w-full bg-canvas border border-line rounded-lg px-4 py-2.5 text-sm text-white placeholder-dark-500 focus:border-accent outline-none" />
-              </div>
-              <div>
-                <label className="text-xs text-muted mb-1.5 block">Email</label>
-                <input value={email} onChange={e => setEmail(e.target.value)} placeholder="your@email.com" type="email"
-                  className="w-full bg-canvas border border-line rounded-lg px-4 py-2.5 text-sm text-white placeholder-dark-500 focus:border-accent outline-none" />
-              </div>
-              <button onClick={saveIdentity} disabled={loading}
-                className="w-full px-4 py-2.5 bg-accent hover:bg-accent/80 text-white rounded-lg text-sm font-medium transition flex items-center justify-center gap-2 disabled:opacity-50">
-                {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                Continue
+      <div className="max-w-3xl space-y-6">
+        <ol className="grid grid-cols-3 gap-4" aria-label="GitHub setup progress">
+          {steps.map((title, index) => (
+            <li key={title}>
+              <button type="button" onClick={() => { setStep(index + 1); setError(null); }} disabled={!!busy || index + 1 > step}
+                aria-current={step === index + 1 ? 'step' : undefined}
+                className={`flex w-full items-center gap-2 border-b-2 pb-3 text-left text-label transition-colors ${step === index + 1 ? 'border-accent text-ink' : 'border-line text-subtle'}`}>
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-control bg-raised font-mono">
+                  {step > index + 1 ? <Check size={16} strokeWidth={1.5} aria-hidden="true" /> : index + 1}
+                </span>
+                <span>{title}</span>
               </button>
-            </div>
-          </div>
-        )}
+            </li>
+          ))}
+        </ol>
 
-        {/* Step 2: SSH Key */}
-        {step === 2 && (
-          <div className="bg-surface border border-line rounded-control p-6">
-            <h2 className="text-white font-semibold mb-4 flex items-center gap-2"><Key className="w-5 h-5 text-accent" /> SSH Key</h2>
-            {publicKey ? (
-              <div className="space-y-4">
-                <div>
-                  <label className="text-xs text-muted mb-1.5 block">Your SSH Public Key</label>
-                  <div className="bg-canvas border border-line rounded-lg p-3 font-mono text-xs text-muted break-all max-h-32 overflow-y-auto select-all">
-                    {publicKey}
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <button onClick={copyKey} className="px-3 py-2 bg-raised hover:bg-raised text-ink text-xs rounded-lg transition flex items-center gap-1.5">
-                    <Copy className="w-3.5 h-3.5" /> Copy Key
-                  </button>
-                  <a href="https://github.com/settings/ssh/new" target="_blank" rel="noopener noreferrer"
-                    className="px-3 py-2 bg-accent/10 hover:bg-accent/20 text-accent text-xs rounded-lg transition flex items-center gap-1.5 border border-accent/20">
-                    <ExternalLink className="w-3.5 h-3.5" /> Add to GitHub
-                  </a>
-                  <button onClick={generateKey} disabled={loading}
-                    className="px-3 py-2 bg-raised hover:bg-raised text-muted text-xs rounded-lg transition flex items-center gap-1.5 disabled:opacity-50">
-                    {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />} Regenerate
-                  </button>
-                </div>
-                <div className="bg-canvas/50 border border-line rounded-lg p-3 space-y-1.5">
-                  <p className="text-xs text-muted font-medium">📋 Instructions:</p>
-                  <p className="text-xs text-subtle">1. Copy the key above</p>
-                  <p className="text-xs text-subtle">2. Click "Add to GitHub" to open GitHub settings</p>
-                  <p className="text-xs text-subtle">3. Paste the key and save</p>
-                  <p className="text-xs text-subtle">4. Come back and click "Test Connection"</p>
-                </div>
-                {testResult?.connected ? (
-                  <div className="text-center py-4 bg-emerald-500/10 border border-emerald-500/20 rounded-lg">
-                    <CheckCircle className="w-8 h-8 text-emerald-400 mx-auto mb-2" />
-                    <p className="text-white font-semibold">Connected to GitHub!</p>
-                    <p className="text-muted text-sm">Authenticated as @{testResult.username}</p>
-                  </div>
-                ) : testResult && !testResult.connected ? (
-                  <div className="text-center py-4 bg-red-500/10 border border-red-500/20 rounded-lg">
-                    <XCircle className="w-8 h-8 text-red-400 mx-auto mb-2" />
-                    <p className="text-white font-semibold">Connection Failed</p>
-                    <p className="text-muted text-sm mb-2">Make sure you've added your SSH key to GitHub</p>
-                    {testResult.error && <pre className="bg-canvas rounded p-2 text-xs text-red-400/70 font-mono max-h-20 overflow-auto">{testResult.error}</pre>}
-                    <button onClick={testConnection} disabled={loading}
-                      className="mt-3 px-4 py-2 bg-accent hover:bg-accent/80 text-white text-sm rounded-lg transition flex items-center gap-1.5 mx-auto disabled:opacity-50">
-                      {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />} Try Again
-                    </button>
-                  </div>
-                ) : (
-                  <button onClick={testConnection} disabled={loading}
-                    className="w-full px-4 py-2.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20 rounded-lg text-sm font-medium transition flex items-center justify-center gap-2 disabled:opacity-50">
-                    {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wifi className="w-4 h-4" />}
-                    Test Connection
-                  </button>
-                )}
-                {testResult?.connected && (
-                  <button onClick={onComplete}
-                    className="w-full px-4 py-2.5 bg-accent hover:bg-accent/80 text-white rounded-lg text-sm font-medium transition flex items-center justify-center gap-2">
-                    <ArrowRight className="w-4 h-4" /> Continue to Git Sync
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="text-center py-6">
-                <Key className="w-12 h-12 text-subtle mx-auto mb-4" />
-                <p className="text-muted text-sm mb-4">Generate an SSH key for GitHub authentication</p>
-                <button onClick={generateKey} disabled={loading}
-                  className="px-6 py-2.5 bg-accent hover:bg-accent/80 text-white rounded-lg text-sm font-medium transition flex items-center justify-center gap-2 mx-auto disabled:opacity-50">
-                  {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Key className="w-4 h-4" />}
-                  Generate SSH Key
-                </button>
-              </div>
-            )}
+        {error && <div role="alert" className="rounded-card border border-danger/25 bg-danger/5 p-4 text-body text-danger">{error}</div>}
+
+        <section className="card p-6 space-y-6" aria-busy={!!busy}>
+          <div>
+            <h2 className="text-base font-medium text-ink">{steps[step - 1]}</h2>
+            <p className="mt-2 text-body text-muted">{step === 1 ? 'This name and email will appear on commits made by the server.' : step === 2 ? 'Add this server’s public key to your GitHub account or a single repository.' : 'Test whether GitHub accepts this server’s SSH key.'}</p>
           </div>
-        )}
+
+          {step === 1 && (
+            <form className="space-y-4" onSubmit={event => { event.preventDefault(); void run('identity', async () => { await gitPost('/github/setup', { name: name.trim(), email: email.trim() }); setStep(2); toast.success({ title: 'Git identity saved' }); }); }}>
+              <div>
+                <label htmlFor="git-setup-name" className="mb-2 block text-label text-muted">Full name</label>
+                <input id="git-setup-name" value={name} onChange={e => setName(e.target.value)} autoComplete="name" required className="field" />
+              </div>
+              <div>
+                <label htmlFor="git-setup-email" className="mb-2 block text-label text-muted">Email</label>
+                <input id="git-setup-email" value={email} onChange={e => setEmail(e.target.value)} type="email" autoComplete="email" required className="field" />
+              </div>
+              <button type="submit" disabled={!!busy || !name.trim() || !email.trim()} className="btn btn-primary">
+                {busy === 'identity' ? <Loader2 size={16} strokeWidth={1.5} className="animate-spin" aria-hidden="true" /> : <Save size={16} strokeWidth={1.5} aria-hidden="true" />}
+                Save and continue
+              </button>
+            </form>
+          )}
+
+          {step === 2 && (
+            <div className="space-y-6">
+              <fieldset>
+                <legend className="mb-2 text-label text-muted">Where to add the public key</legend>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {(['full', 'deploy'] as const).map(mode => (
+                    <button key={mode} type="button" onClick={() => setAccessMode(mode)} aria-pressed={accessMode === mode}
+                      className={`rounded-control border p-4 text-left transition-colors ${accessMode === mode ? 'border-accent/40 bg-accent/5' : 'border-line bg-canvas hover:bg-raised'}`}>
+                      <span className="block text-body font-medium text-ink">{mode === 'full' ? 'GitHub account' : 'Single repository'}</span>
+                      <span className="mt-1 block text-label text-muted">{mode === 'full' ? 'Uses the permissions of your GitHub account' : 'Use a deploy key scoped to one repository'}</span>
+                    </button>
+                  ))}
+                </div>
+                <p className="mt-2 text-label text-subtle">GitHub controls access based on where you add this key</p>
+              </fieldset>
+              {accessMode === 'deploy' && <div><label htmlFor="git-deploy-repo" className="mb-2 block text-label text-muted">Repository (owner/repository)</label><input id="git-deploy-repo" value={deployRepo} onChange={e => setDeployRepo(e.target.value)} placeholder="owner/repository" className="field font-mono" /></div>}
+              {publicKey ? (
+                <>
+                  <div>
+                    <p className="mb-2 text-label text-muted">SSH public key</p>
+                    <pre tabIndex={0} className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-control border border-line bg-canvas p-4 text-label font-mono text-ink select-all">{publicKey}</pre>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => void run('copy', async () => { await copyPublicKey(publicKey); toast.success({ title: 'Public key copied' }); })} disabled={!!busy} className="btn btn-quiet"><Copy size={16} strokeWidth={1.5} aria-hidden="true" />Copy key</button>
+                    {(accessMode === 'full' || deployValid) && <a href={accessMode === 'deploy' ? `https://github.com/${deployRepo.trim()}/settings/keys/new` : 'https://github.com/settings/ssh/new'} target="_blank" rel="noopener noreferrer" className="btn btn-quiet"><ExternalLink size={16} strokeWidth={1.5} aria-hidden="true" />{accessMode === 'deploy' ? 'Add deploy key' : 'Add to GitHub'}</a>}
+                    <button type="button" onClick={() => void generateKey(true)} disabled={!!busy} className="btn btn-quiet"><RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />Replace key</button>
+                  </div>
+                  <ol className="list-decimal space-y-2 pl-5 text-body text-muted">
+                    <li>Copy the public key above</li>
+                    <li>Open {accessMode === 'deploy' ? 'the repository’s deploy key settings' : 'your GitHub SSH key settings'}</li>
+                    <li>Give the key a title, paste it, and save{accessMode === 'deploy' ? '. Enable write access if this server needs to push commits' : ''}</li>
+                    <li>Return here to verify the connection</li>
+                  </ol>
+                  <button type="button" onClick={() => setStep(3)} disabled={!!busy} className="btn btn-primary">Continue to verification<ArrowRight size={16} strokeWidth={1.5} aria-hidden="true" /></button>
+                </>
+              ) : (
+                <button type="button" onClick={() => void generateKey()} disabled={!!busy || (accessMode === 'deploy' && !deployValid)} className="btn btn-primary">
+                  {busy === 'key' ? <Loader2 size={16} strokeWidth={1.5} className="animate-spin" aria-hidden="true" /> : <Key size={16} strokeWidth={1.5} aria-hidden="true" />}Generate SSH key
+                </button>
+              )}
+            </div>
+          )}
+
+          {step === 3 && (
+            <div className="space-y-4">
+              {connected ? (
+                <div role="status" className="rounded-control border border-accent/25 bg-accent/5 p-4">
+                  <p className="flex items-center gap-2 text-body font-medium text-ink"><CheckCircle2 size={16} strokeWidth={1.5} className="text-accent" aria-hidden="true" />Connected to GitHub</p>
+                  <p className="mt-2 text-body text-muted">Authenticated as @{testResult?.username || status.github.username || 'the configured account'}</p>
+                </div>
+              ) : connectionChecked && !busy ? <div role="alert" className="rounded-control border border-danger/25 p-4 space-y-2"><p className="text-body text-danger">Connection failed</p><p className="text-body text-muted">Check that the public key has been added to GitHub</p>{testResult?.error && <pre className="whitespace-pre-wrap break-all font-mono text-label text-muted">{testResult.error}</pre>}</div> : !busy ? <div role="status" className="rounded-control border border-line bg-canvas p-4"><p className="text-body font-medium text-ink">{disconnected ? 'Disconnected from this panel' : 'Connection not checked'}</p><p className="mt-2 text-body text-muted">{disconnected ? 'Your shared SSH keys and Git identity are preserved. Run a connection test to reconnect this panel.' : 'Run a connection test to confirm that GitHub accepts this server’s SSH key'}</p></div> : null}
+              <div className="flex flex-wrap gap-2">
+                <button type="button" onClick={() => void run('test', async () => { setTestResult(null); setConnectionChecked(true); setVerificationRequired(true); const result = await gitPost<{ connected: boolean; username?: string; error?: string }>('/github/test-connection'); setTestResult(result); })} disabled={!!busy} className={`btn ${connected ? 'btn-quiet' : 'btn-primary'}`}>
+                  {busy === 'test' ? <Loader2 size={16} strokeWidth={1.5} className="animate-spin" aria-hidden="true" /> : <Wifi size={16} strokeWidth={1.5} aria-hidden="true" />}{connectionChecked && !connected ? 'Try again' : 'Test connection'}
+                </button>
+                {connected && <button type="button" onClick={onComplete} disabled={!!busy} className="btn btn-primary">Continue to Git sync<ArrowRight size={16} strokeWidth={1.5} aria-hidden="true" /></button>}
+                {!connected && <button type="button" onClick={() => setStep(2)} disabled={!!busy} className="btn btn-quiet"><ArrowLeft size={16} strokeWidth={1.5} aria-hidden="true" />Back to key</button>}
+              </div>
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );

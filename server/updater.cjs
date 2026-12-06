@@ -58,12 +58,30 @@ function currentVersion() {
   catch { return '0.0.0'; }
 }
 
-/** Semver compare, tolerant of a leading `v` and of prerelease suffixes. */
+function parseVersion(value) {
+  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(String(value || ''));
+  if (!match) return null;
+  const prerelease = match[4] ? match[4].split('.') : [];
+  if (prerelease.some(part => /^0\d+$/.test(part))) return null;
+  return { core: match.slice(1, 4).map(Number), prerelease };
+}
+
 function cmpVersion(a, b) {
-  const norm = v => String(v || '').replace(/^v/, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
-  const x = norm(a), y = norm(b);
-  for (let i = 0; i < 3; i++) {
-    if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0) ? 1 : -1;
+  const x = parseVersion(a) || { core: [0, 0, 0], prerelease: [] };
+  const y = parseVersion(b) || { core: [0, 0, 0], prerelease: [] };
+  for (let index = 0; index < 3; index++) {
+    if (x.core[index] !== y.core[index]) return x.core[index] > y.core[index] ? 1 : -1;
+  }
+  if (!x.prerelease.length || !y.prerelease.length) return x.prerelease.length === y.prerelease.length ? 0 : x.prerelease.length ? -1 : 1;
+  for (let index = 0; index < Math.max(x.prerelease.length, y.prerelease.length); index++) {
+    const left = x.prerelease[index], right = y.prerelease[index];
+    if (left === right) continue;
+    if (left === undefined) return -1;
+    if (right === undefined) return 1;
+    const leftNumeric = /^\d+$/.test(left), rightNumeric = /^\d+$/.test(right);
+    if (leftNumeric && rightNumeric) return Number(left) > Number(right) ? 1 : -1;
+    if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
+    return left > right ? 1 : -1;
   }
   return 0;
 }
@@ -182,7 +200,10 @@ async function performCheck() {
     const r = await apiGet(`${API}/releases?per_page=20`);
     if (r.notFound) return { ...base, reason: 'no-releases' };
     base.rate = r.rate;
-    releases = (r.data || []).filter(x => !x.draft && (wantPrerelease || !x.prerelease));
+    releases = (r.data || []).filter(x => {
+      const version = parseVersion(x.tag_name);
+      return version && !x.draft && (wantPrerelease || (!x.prerelease && !version.prerelease.length));
+    });
   } catch (err) {
     return {
       ...base,
@@ -198,7 +219,10 @@ async function performCheck() {
   if (!releases.length) {
     try {
       const t = await apiGet(`${API}/tags?per_page=50`);
-      const tags = (t.data || []).filter(x => /^v?\d+\.\d+\.\d+/.test(x.name));
+      const tags = (t.data || []).filter(x => {
+        const version = parseVersion(x.name);
+        return version && (config.channel === 'beta' || !version.prerelease.length);
+      });
       if (!tags.length) return { ...base, reason: 'no-releases' };
       releases = tags.map(x => ({
         tag_name: x.name,
@@ -206,7 +230,7 @@ async function performCheck() {
         body: null,
         html_url: `https://github.com/${REPO}/releases/tag/${encodeURIComponent(x.name)}`,
         published_at: null,
-        prerelease: false,
+        prerelease: parseVersion(x.name).prerelease.length > 0,
         tarball_url: x.tarball_url,
         _fromTag: true,
       }));
@@ -232,7 +256,7 @@ async function performCheck() {
   base.releaseName = latest.name || latest.tag_name;
   base.releaseNotes = latest.body || null;
   base.publishedAt = latest.published_at;
-  base.prerelease = !!latest.prerelease;
+  base.prerelease = !!latest.prerelease || !!parseVersion(latest.tag_name)?.prerelease.length;
   base.tarballUrl = latest.tarball_url;
   base.updateAvailable = cmpVersion(base.latestVersion, version) > 0;
 
@@ -418,6 +442,7 @@ function autoInstallDecision(result, config = loadConfig(), now = new Date()) {
 const AUTO_RETRY_BACKOFF_MS = 6 * 3600 * 1000;
 
 let timer = null;
+let initialTimer = null;
 let windowTimer = null;
 let onAutoInstall = null;
 
@@ -446,12 +471,18 @@ function maybeAutoInstall(result) {
  *  interval. Failures are swallowed: an unreachable GitHub must never affect
  *  the panel's own availability. */
 function startBackgroundChecks() {
+  if (timer) clearInterval(timer);
+  if (windowTimer) clearInterval(windowTimer);
+  if (initialTimer) clearTimeout(initialTimer);
+  timer = windowTimer = initialTimer = null;
   const config = loadConfig();
   if (!config.enabled) return;
   const run = () => {
+    if (!loadConfig().enabled) return;
     check({ force: true }).then(result => { maybeAutoInstall(result); }).catch(() => {});
   };
-  setTimeout(run, 30_000).unref?.();
+  initialTimer = setTimeout(run, 30_000);
+  initialTimer.unref?.();
   if (timer) clearInterval(timer);
   timer = setInterval(run, Math.max(1, config.checkIntervalHours) * 3600 * 1000);
   timer.unref?.();
@@ -556,39 +587,50 @@ function runnerCommand(execPath, args) {
   };
 }
 
+let launchInProgress = false;
 function startUpdate({ tag, tarballUrl, auto = false }) {
-  if (!fs.existsSync(RUNNER)) throw new Error('Update runner is missing from this installation');
-
-  const tmpRunner = path.join(
-    os.tmpdir(),
-    `vps-manager-update-runner-${Date.now()}.mjs`
-  );
-  fs.copyFileSync(RUNNER, tmpRunner);
-
-  const logFd = fs.openSync(path.join(os.tmpdir(), 'vps-manager-update.log'), 'a');
-  const { cmd, args } = runnerCommand(process.execPath, [tmpRunner, ROOT, tag, tarballUrl]);
-  const child = spawn(cmd, args, {
-    cwd: os.tmpdir(),
-    detached: true,
-    stdio: ['ignore', logFd, logFd],
-    env: { ...process.env },
-  });
-  child.unref();
-
-  const initial = {
-    running: true,
-    ok: null,
-    step: 'check',
-    message: 'Starting…',
-    fromVersion: currentVersion(),
-    toVersion: String(tag).replace(/^v/, ''),
-    startedAt: Date.now(),
-    pid: child.pid,
-    auto,
-    log: [],
-  };
-  try { writeJson(STATUS_FILE, initial); } catch {}
-  return { pid: child.pid, tag };
+  if (launchInProgress || readStatus()?.running) throw Object.assign(new Error('An update is already running'), { code: 'UPDATE_RUNNING', status: 409 });
+  launchInProgress = true;
+  let logFd;
+  let initial;
+  let child;
+  try {
+    if (!fs.existsSync(RUNNER)) throw new Error('Update runner is missing from this installation');
+    const tmpRunner = path.join(os.tmpdir(), `vps-manager-update-runner-${Date.now()}-${require('crypto').randomBytes(6).toString('hex')}.mjs`);
+    fs.copyFileSync(RUNNER, tmpRunner);
+    initial = {
+      running: true, ok: null, step: 'check', message: 'Starting…',
+      fromVersion: currentVersion(), toVersion: String(tag).replace(/^v/, ''),
+      startedAt: Date.now(), pid: null, auto, log: [],
+    };
+    // Reserve the run before spawning. Concurrent manual/background callers
+    // must see the reservation even while the runner has not written status.
+    writeJson(STATUS_FILE, initial);
+    logFd = fs.openSync(path.join(os.tmpdir(), 'vps-manager-update.log'), 'a');
+    const { cmd, args } = runnerCommand(process.execPath, [tmpRunner, ROOT, tag, tarballUrl]);
+    child = spawn(cmd, args, { cwd: os.tmpdir(), detached: true, stdio: ['ignore', logFd, logFd], env: { ...process.env } });
+    child.once('error', () => {
+      const current = readStatus();
+      if (current?.startedAt === initial.startedAt && (!current.pid || current.pid === child.pid)) {
+        try { writeJson(STATUS_FILE, { ...initial, running: false, ok: false, error: 'Unable to launch update runner', finishedAt: Date.now() }); } catch {}
+      }
+    });
+    child.unref();
+    // Never overwrite a status the detached runner has already advanced.
+    const current = readStatus();
+    if (current?.startedAt === initial.startedAt && current.pid === null) {
+      try { writeJson(STATUS_FILE, { ...current, pid: child.pid }); } catch {}
+    }
+    return { pid: child.pid, tag };
+  } catch (error) {
+    if (initial && !child) {
+      try { writeJson(STATUS_FILE, { ...initial, running: false, ok: false, error: 'Unable to launch update runner', finishedAt: Date.now() }); } catch {}
+    }
+    throw error;
+  } finally {
+    if (logFd !== undefined) { try { fs.closeSync(logFd); } catch {} }
+    launchInProgress = false;
+  }
 }
 
 module.exports = {

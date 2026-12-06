@@ -29,6 +29,7 @@ import {
 export type ModState = 'off' | 'once' | 'lock';
 
 interface Props {
+  disabled?: boolean;
   onKey: (data: string) => void;
   onPaste: () => void;
   /**
@@ -49,7 +50,7 @@ interface Props {
  *  target clears ~40px instead of ~28px. */
 const QUICK_CHARS = ['|', '/', '-', '_', '~', '$', '.', ':', '*', '"', "'", '>', '&', '\\', '{', '}', '[', ']', '(', ')', '#', '!', '=', '?', '+', ';', '@', '%'];
 
-export default function TerminalKeyBar({ onKey, onPaste, ctrl, alt, setCtrl, setAlt }: Props) {
+export default function TerminalKeyBar({ disabled = false, onKey, onPaste, ctrl, alt, setCtrl, setAlt }: Props) {
 
   // off -> once (next key only) -> lock (until tapped off). Chording is
   // impossible on a touch screen, so modifiers must be sticky.
@@ -60,13 +61,12 @@ export default function TerminalKeyBar({ onKey, onPaste, ctrl, alt, setCtrl, set
     setAlt(a => (a === 'once' ? 'off' : a));
   };
 
-  const sendChar = (ch: string) => {
-    if (ctrl !== 'off') {
-      const b = ctrlByte(ch);
-      if (b) { onKey(b); consume(); return; }
-    }
-    if (alt !== 'off') { onKey('\x1b' + ch); consume(); return; }
-    onKey(ch);
+  const sendChar = (character: string) => {
+    let output = character;
+    if (ctrl !== 'off') output = ctrlByte(character) ?? character;
+    if (alt !== 'off') output = '\x1b' + output;
+    onKey(output);
+    if (output !== character) consume();
   };
 
   const sendRaw = (seq: string) => { onKey(seq); consume(); };
@@ -79,23 +79,23 @@ export default function TerminalKeyBar({ onKey, onPaste, ctrl, alt, setCtrl, set
   const key =
     'h-11 rounded-control border border-line bg-raised text-ink text-meta font-medium ' +
     'flex items-center justify-center select-none ' +
-    'active:bg-accent/30 active:border-accent/50 active:scale-[0.96] ' +
-    'transition-[background-color,border-color,transform] duration-100';
+    'active:bg-accent/30 active:border-accent/50 ' +
+    'transition-colors duration-100';
 
   const modClass = (s: ModState) =>
     s === 'lock'
-      ? 'bg-accent text-canvas border-accent shadow-btn'
+      ? 'bg-accent text-canvas border-accent '
       : s === 'once'
         ? 'bg-accent/25 text-accent border-accent/50'
         : 'bg-raised text-ink border-line';
 
   return (
-    <div
-      className="md:hidden border-t border-line bg-surface px-2 pt-2"
+    <fieldset disabled={disabled} aria-label="Terminal key shortcuts"
+      className="md:hidden shrink-0 min-w-0 disabled:opacity-50 border-t border-line bg-surface px-2 pt-2"
       style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 0.5rem)' }}
     >
       {/* Row 1 — everything critical, all on screen, no horizontal scroll. */}
-      <div className="grid grid-cols-8 gap-1.5">
+      <div className="grid grid-cols-8 gap-1">
         <button
           onMouseDown={hold} onClick={() => setCtrl(cycle)}
           aria-pressed={ctrl !== 'off'} aria-label="Control modifier"
@@ -119,40 +119,40 @@ export default function TerminalKeyBar({ onKey, onPaste, ctrl, alt, setCtrl, set
         <button onMouseDown={hold} onClick={() => { onKey('\x04'); consume(); }} className={`${key} font-mono`} aria-label="Send end of file, Control D">^D</button>
         <button onMouseDown={hold} onClick={() => { onKey('\x0c'); consume(); }} className={`${key} font-mono`} aria-label="Clear screen, Control L">^L</button>
         <button onMouseDown={hold} onClick={onPaste} className={key} aria-label="Paste from clipboard">
-          <ClipboardPaste className="w-4 h-4" strokeWidth={1.75} />
+          <ClipboardPaste className="w-4 h-4" strokeWidth={1.5} />
         </button>
       </div>
 
       {/* Row 2 — arrows get full-size targets; they drive shell history. */}
-      <div className="grid grid-cols-8 gap-1.5 mt-1.5">
-        <button onMouseDown={hold} onClick={() => sendRaw(KEY_LEFT)} className={`${key} col-span-1`} aria-label="Arrow left"><ArrowLeft className="w-4 h-4" strokeWidth={2} /></button>
-        <button onMouseDown={hold} onClick={() => sendRaw(KEY_DOWN)} className={`${key} col-span-1`} aria-label="Arrow down"><ArrowDown className="w-4 h-4" strokeWidth={2} /></button>
-        <button onMouseDown={hold} onClick={() => sendRaw(KEY_UP)} className={`${key} col-span-1`} aria-label="Arrow up"><ArrowUp className="w-4 h-4" strokeWidth={2} /></button>
-        <button onMouseDown={hold} onClick={() => sendRaw(KEY_RIGHT)} className={`${key} col-span-1`} aria-label="Arrow right"><ArrowRight className="w-4 h-4" strokeWidth={2} /></button>
+      <div className="grid grid-cols-8 gap-1 mt-1">
+        <button onMouseDown={hold} onClick={() => sendRaw(KEY_LEFT)} className={`${key} col-span-1`} aria-label="Arrow left"><ArrowLeft className="w-4 h-4" strokeWidth={1.5} /></button>
+        <button onMouseDown={hold} onClick={() => sendRaw(KEY_DOWN)} className={`${key} col-span-1`} aria-label="Arrow down"><ArrowDown className="w-4 h-4" strokeWidth={1.5} /></button>
+        <button onMouseDown={hold} onClick={() => sendRaw(KEY_UP)} className={`${key} col-span-1`} aria-label="Arrow up"><ArrowUp className="w-4 h-4" strokeWidth={1.5} /></button>
+        <button onMouseDown={hold} onClick={() => sendRaw(KEY_RIGHT)} className={`${key} col-span-1`} aria-label="Arrow right"><ArrowRight className="w-4 h-4" strokeWidth={1.5} /></button>
         <button onMouseDown={hold} onClick={() => sendChar('|')} className={`${key} font-mono`} aria-label="Insert pipe">|</button>
         <button onMouseDown={hold} onClick={() => sendChar('/')} className={`${key} font-mono`} aria-label="Insert slash">/</button>
         <button onMouseDown={hold} onClick={() => sendChar('-')} className={`${key} font-mono`} aria-label="Insert hyphen">-</button>
         <button
           onMouseDown={hold} onClick={() => { onKey('\r'); consume(); }}
           className={`${key} bg-accent/15 text-accent border-accent/40`} aria-label="Enter"
-        ><CornerDownLeft className="w-4 h-4" strokeWidth={2} /></button>
+        ><CornerDownLeft className="w-4 h-4" strokeWidth={1.5} /></button>
       </div>
 
       {/* Row 3 — punctuation. Scrollable by design, but padded so no key is
-          clipped against a screen edge, and faded to signal more content. */}
-      <div className="flex items-center gap-1.5 mt-1.5 overflow-x-auto scrollbar-none mask-fade-l">
+          clipped against a screen edge. */}
+      <div className="flex items-center gap-1 mt-1 overflow-x-auto scrollbar-none ">
         {QUICK_CHARS.map(ch => (
           <button
             key={ch}
             onMouseDown={hold}
             onClick={() => sendChar(ch)}
-            className="shrink-0 w-10 h-10 rounded-control bg-canvas border border-line/70 text-meta font-mono text-subtle active:bg-accent/25 active:text-ink active:scale-[0.96] transition-[background-color,transform] duration-100 flex items-center justify-center"
+            className="shrink-0 w-10 h-10 rounded-control bg-canvas border border-line/70 text-meta font-mono text-muted active:bg-accent/25 active:text-ink transition-colors duration-100 flex items-center justify-center"
             aria-label={`Insert ${ch}`}
           >
             {ch}
           </button>
         ))}
       </div>
-    </div>
+    </fieldset>
   );
 }

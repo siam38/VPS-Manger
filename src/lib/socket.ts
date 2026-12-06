@@ -1,40 +1,95 @@
 import { io, Socket } from 'socket.io-client';
-import { getToken } from './auth';
+import { ensureFreshToken, getToken, onAuthChange, refresh } from './auth';
 
 let socket: Socket | null = null;
+let stopWatchingAuth: (() => void) | null = null;
 
-/**
- * Returns the shared, authenticated socket.
- *
- * Note what this deliberately does NOT do any more: rebuild the connection
- * when the token string changes. Access tokens now rotate roughly every
- * twelve minutes, and the old "token differs, reconnect" rule would have
- * torn down every live terminal and log stream four times an hour — turning
- * the session fix into a worse bug than the one it replaced.
- *
- * The server authenticates the socket once at handshake, so an established
- * connection stays valid. What matters is that *re*connects present a current
- * token, which is why `auth` is a callback: socket.io re-evaluates it on every
- * reconnection attempt, picking up whatever the latest token is at that moment.
- *
- * Ending a session is the one case that must drop the connection, and that
- * goes through disconnectSocket() explicitly.
- */
+/** Keep live terminals connected through token rotation; renew before handshakes. */
 export function getSocket(): Socket {
   if (!socket) {
-    socket = io('/', {
-      // Callback form: re-read on every (re)connect attempt.
-      auth: (cb: (data: Record<string, unknown>) => void) => cb({ token: getToken() ?? '' }),
+    let handshakeToken: string | null = null;
+    let lastConnectToken: string | null = null;
+    let lastRefreshToken: string | null = null;
+    let authRetryUsed = false;
+    let needsAuthRecovery = false;
+    let recoveringAuth = false;
+    const current = io('/', {
+      auth: (cb: (data: Record<string, unknown>) => void) => {
+        void ensureFreshToken().then(token => {
+          if (socket !== current) return;
+          handshakeToken = token;
+          lastConnectToken = token;
+          cb({ token: token ?? '' });
+        });
+      },
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 500,
       reconnectionDelayMax: 5000,
     });
+    socket = current;
+
+    const reconnectWith = (token: string) => {
+      if (socket !== current || current.connected || token === lastConnectToken) return;
+      lastConnectToken = token;
+      current.connect();
+    };
+    const renewConnectedSocket = (token: string) => {
+      if (socket !== current || !current.connected || token === lastRefreshToken) return;
+      lastRefreshToken = token;
+      // The server accepts only a valid JWT from this socket's original family,
+      // then extends its expiry timer without tearing down terminals or logs.
+      current.emit('auth:refresh', { token });
+    };
+    const recoverAuth = async () => {
+      if (authRetryUsed || socket !== current) return;
+      authRetryUsed = true;
+      recoveringAuth = true;
+      try {
+        const latestToken = getToken();
+        const token = latestToken && latestToken !== handshakeToken ? latestToken : await refresh();
+        if (socket === current && token && token !== handshakeToken) reconnectWith(token);
+      } finally {
+        recoveringAuth = false;
+      }
+    };
+    current.on('connect', () => {
+      authRetryUsed = false;
+      needsAuthRecovery = false;
+      lastRefreshToken = handshakeToken;
+      const latestToken = getToken();
+      if (latestToken) renewConnectedSocket(latestToken);
+    });
+    current.on('connect_error', error => {
+      if (error.message === 'No token' || error.message === 'Invalid token') {
+        needsAuthRecovery = true;
+        void recoverAuth();
+      }
+    });
+    current.on('disconnect', reason => {
+      // Socket.IO does not reconnect automatically after a server disconnect.
+      // If renewal is temporarily unavailable, a later token rotation resumes it.
+      if (reason === 'io server disconnect') {
+        needsAuthRecovery = true;
+        void recoverAuth();
+      }
+    });
+    stopWatchingAuth = onAuthChange(token => {
+      if (!token) { disconnectSocket(); return; }
+      if (current.connected) renewConnectedSocket(token);
+      else if (needsAuthRecovery && !recoveringAuth) reconnectWith(token);
+    });
   }
   return socket;
 }
 
 export function disconnectSocket() {
-  if (socket) { socket.disconnect(); socket = null; }
+  stopWatchingAuth?.();
+  stopWatchingAuth = null;
+  if (socket) {
+    const current = socket;
+    socket = null;
+    current.disconnect();
+  }
 }

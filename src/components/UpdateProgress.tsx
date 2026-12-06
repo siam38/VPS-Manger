@@ -1,128 +1,83 @@
 import { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, XCircle, Loader2, RotateCcw } from 'lucide-react';
+import { CheckCircle2, XCircle, Loader2, RotateCcw, WifiOff } from 'lucide-react';
 import { fetchUpdateStatus, STEP_LABELS, type UpdateStatus } from '../lib/update';
 
-/**
- * Live progress for a running update.
- *
- * The hard part: partway through, the panel restarts and this page's own
- * server disappears. A failed poll is therefore the *expected* state, not an
- * error — it is treated as "still working" until the server answers again.
- */
-export default function UpdateProgress({ onDone }: { onDone?: (s: UpdateStatus) => void }) {
+interface Props {
+  onDone?: (status: UpdateStatus) => void;
+  onIdle?: () => void;
+}
+
+export default function UpdateProgress({ onDone, onIdle }: Props) {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
   const [unreachable, setUnreachable] = useState(false);
-  const done = useRef(false);
+  const startedWaiting = useRef(Date.now());
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
 
   useEffect(() => {
     let alive = true;
-    let timer: number;
+    let pollTimer: number | undefined;
+    let reloadTimer: number | undefined;
 
     const poll = async () => {
-      const s = await fetchUpdateStatus();
+      const result = await fetchUpdateStatus();
       if (!alive) return;
-
-      if (!s) {
-        // Server is down mid-restart. Keep the last known step on screen.
+      if (!result) {
         setUnreachable(true);
       } else {
         setUnreachable(false);
-        setStatus(s);
-        if (!s.running && !done.current) {
-          done.current = true;
-          onDone?.(s);
-          // A finished update means the bundle on disk changed; reload so the
-          // browser is not left running the previous build's JavaScript.
-          if (s.ok) setTimeout(() => window.location.reload(), 2500);
+        setStatus(result);
+        // The status endpoint also returns an idle sentinel with ok:null.
+        // Only an explicit success or failure is a completed update.
+        if (!result.running && (result.ok === true || result.ok === false)) {
+          if (result.ok) reloadTimer = window.setTimeout(() => window.location.reload(), 2500);
+          onDoneRef.current?.(result);
           return;
         }
       }
-      timer = window.setTimeout(poll, 2000);
+      pollTimer = window.setTimeout(poll, 2000);
     };
 
-    poll();
-    return () => { alive = false; window.clearTimeout(timer); };
-  }, [onDone]);
+    void poll();
+    return () => {
+      alive = false;
+      window.clearTimeout(pollTimer);
+      window.clearTimeout(reloadTimer);
+    };
+  }, []);
 
-  if (!status) {
-    return (
-      <div className="flex items-center gap-2 text-meta text-muted">
-        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-        Starting update…
-      </div>
-    );
-  }
-
-  const steps = status.steps ?? Object.keys(STEP_LABELS);
-  const currentIdx = steps.indexOf(status.step ?? '');
-  const failed = status.running === false && status.ok === false;
-  const succeeded = status.running === false && status.ok === true;
+  const failed = status?.running === false && status.ok === false;
+  const succeeded = status?.running === false && status.ok === true;
+  const recorded = !!status && (status.running || failed || succeeded);
+  const steps = (status?.steps ?? Object.keys(STEP_LABELS)).filter(step => step !== 'done');
+  const currentIndex = steps.indexOf(status?.step ?? '');
+  const message = unreachable ? 'Update status is temporarily unavailable'
+    : !recorded ? 'Waiting for the updater to report progress…'
+    : status?.message || (succeeded ? 'Panel update completed' : failed ? 'Panel update failed' : STEP_LABELS[status?.step ?? ''] || 'Update in progress');
+  const Icon = unreachable ? WifiOff : succeeded ? CheckCircle2 : failed ? XCircle : Loader2;
 
   return (
-    <div className="space-y-4" role="status" aria-live="polite">
+    <div className="space-y-5">
       <div className="flex items-start gap-3">
-        <div className="mt-0.5 shrink-0">
-          {succeeded ? <CheckCircle2 className="w-5 h-5 text-success" aria-hidden="true" />
-            : failed ? <XCircle className="w-5 h-5 text-danger" aria-hidden="true" />
-            : <Loader2 className="w-5 h-5 text-accent animate-spin" aria-hidden="true" />}
-        </div>
-        <div className="min-w-0">
-          <div className="text-body text-ink">{status.message}</div>
-          <div className="text-label text-muted mt-0.5 font-mono tabular">
-            v{status.fromVersion} → v{status.toVersion}
+        <Icon className={`mt-1 h-4 w-4 shrink-0 ${unreachable ? 'text-warning' : failed ? 'text-danger' : succeeded ? 'text-accent' : 'text-muted animate-spin motion-reduce:animate-none'}`} strokeWidth={1.5} aria-hidden="true" />
+        <div className="min-w-0 flex-1">
+          <div role="status" aria-live="polite" aria-atomic="true">
+            <p className="break-words text-body text-ink">{message}</p>
+            {unreachable && <p className="mt-2 text-meta text-muted">The panel may be restarting. Retrying the connection automatically.</p>}
+            {succeeded && <p className="mt-2 text-meta text-muted">Reloading this page to load the installed version</p>}
           </div>
-          {unreachable && status.running && (
-            <div className="text-label text-warning mt-1">
-              Panel is restarting — this page will reconnect on its own.
-            </div>
-          )}
+          {status?.fromVersion && status.toVersion && <p className="mt-2 font-mono text-label text-muted tabular-nums">v{status.fromVersion} → v{status.toVersion}</p>}
+          {!unreachable && !recorded && status && Date.now() - startedWaiting.current >= 10000 && <div className="mt-3 space-y-3"><p className="text-meta text-muted">No active update is reported. This page will keep checking.</p>{onIdle && <button type="button" onClick={onIdle} className="btn btn-quiet btn-sm">Return to update settings</button>}</div>}
         </div>
       </div>
 
-      {!failed && !succeeded && (
-        <ol className="space-y-1.5">
-          {steps.filter(s => s !== 'done').map((s, i) => {
-            const state = i < currentIdx ? 'done' : i === currentIdx ? 'active' : 'todo';
-            return (
-              <li key={s} className="flex items-center gap-2.5 text-meta">
-                <span
-                  aria-hidden="true"
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    state === 'done' ? 'bg-success'
-                      : state === 'active' ? 'bg-accent animate-pulse'
-                      : 'bg-line-strong'
-                  }`}
-                />
-                <span className={state === 'todo' ? 'text-muted' : 'text-ink'}>
-                  {STEP_LABELS[s] ?? s}
-                </span>
-              </li>
-            );
-          })}
-        </ol>
-      )}
+      {recorded && !failed && !succeeded && <ol className="space-y-3" aria-label="Update steps">{steps.map((step, index) => {
+        const state = index < currentIndex ? 'done' : index === currentIndex ? 'active' : 'pending';
+        return <li key={step} aria-current={state === 'active' ? 'step' : undefined} className="flex items-center gap-3 text-meta"><span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${state === 'done' ? 'bg-accent' : state === 'active' ? 'border border-accent bg-transparent' : 'bg-line-strong'}`} /><span className={state === 'pending' ? 'text-muted' : 'text-ink'}>{STEP_LABELS[step] ?? step}<span className="sr-only">{state === 'done' ? ', complete' : state === 'active' ? ', in progress' : ', pending'}</span></span></li>;
+      })}</ol>}
 
-      {failed && (
-        <div className="space-y-2">
-          <div className="text-meta text-danger">{status.error}</div>
-          {status.rolledBack && (
-            <div className="flex items-center gap-2 text-meta text-muted">
-              <RotateCcw className="w-4 h-4 shrink-0" aria-hidden="true" />
-              The previous version was restored automatically.
-            </div>
-          )}
-        </div>
-      )}
-
-      {status.log?.length ? (
-        <details className="text-label">
-          <summary className="text-muted cursor-pointer hover:text-ink">Show log</summary>
-          <pre className="mt-2 p-3 bg-canvas border border-line rounded-control overflow-x-auto
-                          text-muted font-mono leading-relaxed max-h-56 overflow-y-auto">
-            {status.log.join('\n')}
-          </pre>
-        </details>
-      ) : null}
+      {failed && <div className="space-y-3">{status?.error && <p className="break-words text-meta text-danger">{status.error}</p>}{status?.rolledBack && <p className="flex items-start gap-2 text-meta text-muted"><RotateCcw className="mt-1 h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />The previous version was restored automatically</p>}</div>}
+      {!!status?.log?.length && <details className="text-label"><summary className="cursor-pointer text-muted hover:text-ink">Show update log</summary><pre className="mt-3 max-h-56 overflow-auto rounded-control border border-line bg-canvas p-3 font-mono leading-relaxed text-muted">{status.log.join('\n')}</pre></details>}
     </div>
   );
 }

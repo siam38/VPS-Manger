@@ -7,6 +7,7 @@ import { readFileSync } from 'fs';
 // and the footer. These used to be hand-typed strings that drifted: package.json
 // said 2.0.0 while the login screen said v3.1.
 const pkg = JSON.parse(readFileSync(path.resolve(__dirname, 'package.json'), 'utf8'));
+const apiTarget = process.env.VPS_API_TARGET || 'http://127.0.0.1:48292';
 
 export default defineConfig({
   plugins: [react()],
@@ -19,8 +20,8 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      '/api': 'http://localhost:3847',
-      '/socket.io': { target: 'http://localhost:3847', ws: true }
+      '/api': apiTarget,
+      '/socket.io': { target: apiTarget, ws: true }
     }
   },
   build: {

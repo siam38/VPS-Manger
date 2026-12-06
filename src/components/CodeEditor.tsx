@@ -98,6 +98,8 @@ const CodeEditor = forwardRef<CodeEditorHandle, Props>(function CodeEditor(
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
   const onCursorRef = useRef(onCursor);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
   useEffect(() => { onChangeRef.current = onChange; }, [onChange]);
   useEffect(() => { onSaveRef.current = onSave; }, [onSave]);
   useEffect(() => { onCursorRef.current = onCursor; }, [onCursor]);
@@ -286,18 +288,18 @@ const CodeEditor = forwardRef<CodeEditorHandle, Props>(function CodeEditor(
     getValue: () => viewRef.current?.state.doc.toString() ?? '',
     setValue: v => {
       const view = viewRef.current;
-      if (!view) return;
+      if (!view || readOnlyRef.current) return;
       view.dispatch({
         changes: { from: 0, to: view.state.doc.length, insert: v },
       });
     },
     focus: () => viewRef.current?.focus(),
-    undo: () => run(v => undo(v)),
-    redo: () => run(v => redo(v)),
+    undo: () => run(v => { if (!readOnlyRef.current) undo(v); }),
+    redo: () => run(v => { if (!readOnlyRef.current) redo(v); }),
     selectAll: () => run(v => selectAll(v)),
-    indent: () => run(v => indentMore(v)),
-    outdent: () => run(v => indentLess(v)),
-    toggleComment: () => run(v => toggleComment(v)),
+    indent: () => run(v => { if (!readOnlyRef.current) indentMore(v); }),
+    outdent: () => run(v => { if (!readOnlyRef.current) indentLess(v); }),
+    toggleComment: () => run(v => { if (!readOnlyRef.current) toggleComment(v); }),
     openSearch: () => run(v => openSearchPanel(v)),
     goToStart: () => run(v => cursorDocStart(v)),
     goToEnd: () => run(v => cursorDocEnd(v)),
@@ -310,6 +312,7 @@ const CodeEditor = forwardRef<CodeEditorHandle, Props>(function CodeEditor(
       });
     }),
     insert: text => run(v => {
+      if (readOnlyRef.current) return;
       const sel = v.state.selection.main;
       v.dispatch({
         changes: { from: sel.from, to: sel.to, insert: text },
@@ -323,8 +326,8 @@ const CodeEditor = forwardRef<CodeEditorHandle, Props>(function CodeEditor(
     <div className={`relative h-full min-h-0 ${className}`}>
       <div ref={hostRef} className="h-full overflow-hidden" />
       {!langReady && (
-        <span className="absolute top-2 right-3 text-label text-subtle pointer-events-none">
-          loading syntax…
+        <span className="absolute top-2 right-3 text-label text-muted pointer-events-none">
+          Loading syntax…
         </span>
       )}
     </div>

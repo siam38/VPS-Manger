@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft, Check, ChevronRight, FileCode, Folder, FolderOpen,
   Loader2, Plus, Target, X, Zap,
 } from 'lucide-react';
+import Modal from '../Modal';
 import { apiGet, apiPost } from '../../lib/api';
 import { useToast } from '../../lib/toast';
 import { getPlatform } from '../../lib/platform';
@@ -30,7 +31,7 @@ const STEP_TITLES = [
 const STEP_HINTS = [
   'Where the app lives on this server.',
   'The file PM2 runs to boot your app.',
-  'Defaults are safe — only the name is required.',
+  'Choose a name and the restart behaviour',
   'Check it over, then start the app.',
 ];
 
@@ -52,6 +53,8 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
   const [browsePath, setBrowsePath] = useState('');
   const [browseData, setBrowseData] = useState<BrowseResult | null>(null);
   const [loadingBrowse, setLoadingBrowse] = useState(false);
+  const [browseError, setBrowseError] = useState<string | null>(null);
+  const browseRequest = useRef(0);
   const [selectedFolder, setSelectedFolder] = useState('');
   const [projectFiles, setProjectFiles] = useState<BrowseResult['projectFiles']>([]);
 
@@ -74,18 +77,26 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
   const [nodeArgs, setNodeArgs] = useState('');
   const [envVars, setEnvVars] = useState<EnvVar[]>([]);
   const [creating, setCreating] = useState(false);
+  const createLock = useRef(false);
 
   const loadDir = useCallback(async (dirPath: string) => {
+    const request = ++browseRequest.current;
     setLoadingBrowse(true);
+    setBrowseError(null);
     try {
       const data = await apiGet<BrowseResult>(`/api/pm2/browse-dirs?path=${encodeURIComponent(dirPath)}`);
+      if (request !== browseRequest.current) return;
+      setSelectedFolder(data.path);
+      setSelectedFile('');
+      setManualFile('');
       setBrowseData(data);
       setBrowsePath(data.path);
       setProjectFiles(data.projectFiles);
     } catch (e: any) {
-      toast.error({ title: 'Could not read folder', description: e.message });
+      if (request === browseRequest.current) setBrowseError(e?.message || 'Could not read folder');
+    } finally {
+      if (request === browseRequest.current) setLoadingBrowse(false);
     }
-    setLoadingBrowse(false);
   }, [toast]);
 
   // Start where the host actually keeps projects, not a literal '/root'.
@@ -108,18 +119,20 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
   const targetDir = selectedFolder || browsePath;
 
   const canContinue =
-    (step === 1 && !!targetDir) ||
+    (step === 1 && !!targetDir && !loadingBrowse && !browseError) ||
     (step === 2 && !!startFile) ||
     (step === 3 && !!appName.trim());
 
   const create = async () => {
+    if (createLock.current || !appName.trim() || !startFile || !targetDir) return;
+    createLock.current = true;
     setCreating(true);
     try {
       const envObj: Record<string, string> = {};
       envVars.forEach(({ key, value }) => { if (key) envObj[key] = value; });
       if (smartRestart) envObj['PANEL_SMART_RESTART'] = 'true';
 
-      await apiPost('/api/pm2/start-advanced', {
+      const result = await apiPost<{ savedForBoot?: boolean; saveError?: string }>('/api/pm2/start-advanced', {
         script: startFile,
         name: appName.trim(),
         cwd: targetDir,
@@ -135,48 +148,27 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
         node_args: nodeArgs || undefined,
         interpreter,
         autorestart: autoRestart,
+        saveForBoot,
       });
 
-      // Starting an app without saving means it silently disappears on the
-      // next reboot. Offer it inline rather than making people find it later.
-      if (saveForBoot) {
-        try { await apiPost('/api/pm2/save', {}); } catch { /* non-fatal */ }
+      if (saveForBoot && (result.savedForBoot === false || result.saveError)) {
+        toast.error({ title: `${appName} started, but the process list was not saved`, description: result.saveError || 'Open Boot settings and retry saving before rebooting.' });
+      } else {
+        toast.success({ title: `${appName} started` });
       }
-
-      toast.success({ title: `${appName} started` });
       onCreated();
       onClose();
     } catch (e: any) {
       toast.error({ title: 'Could not start app', description: e.message });
     }
+    createLock.current = false;
     setCreating(false);
   };
 
   const segments = browsePath.split('/').filter(Boolean);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm sm:p-4">
-      <div className="bg-canvas border border-line w-full sm:max-w-2xl h-[94vh] sm:h-auto sm:max-h-[88vh]
-                      rounded-t-modal sm:rounded-modal overflow-hidden flex flex-col shadow-2xl animate-slide-up">
-
-        {/* Header — the title states the STEP, not the wizard. The old header
-         * said "New application" with the step name under it, and the rail
-         * below said the step name again: the same word twice in 40px.
-         * Now the header carries the current step plus what it's for, which
-         * is the one piece of guidance that was missing entirely. */}
-        <div className="flex items-start justify-between gap-3 px-4 sm:px-5 py-3 border-b border-line shrink-0">
-          <div className="min-w-0">
-            <p className="text-label text-subtle">New application</p>
-            <h3 className="text-title font-semibold text-ink leading-tight">{STEP_TITLES[step - 1]}</h3>
-            <p className="text-meta text-muted mt-0.5">{STEP_HINTS[step - 1]}</p>
-          </div>
-          {/* Icon-only square: this is exactly the case the 44px minimum is
-            * FOR, unlike the text buttons that were wrongly inflated to match. */}
-          <button onClick={onClose} className="btn-icon shrink-0 -mr-1" aria-label="Close wizard">
-            <X className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />
-          </button>
-        </div>
-
+    <Modal title={STEP_TITLES[step - 1]} description={`New application · ${STEP_HINTS[step - 1]}`} onClose={() => { if (!createLock.current) onClose(); }} className="max-w-2xl">
         {/* Step rail.
          *
          * The names used to be `max-sm:sr-only`, so a phone got four numbered
@@ -187,7 +179,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
          * Now: a single continuous track where the ACTIVE step keeps its name
          * at every width and completed steps collapse to ticks. You always
          * know where you are, and it costs one row instead of four labels. */}
-        <ol className="flex items-start px-4 sm:px-5 pb-3 shrink-0" aria-label="Progress">
+        <ol className="flex items-start px-6 pb-3 shrink-0" aria-label="Progress">
           {STEPS.map((s, i) => {
             const n = i + 1;
             const done = n < step;
@@ -200,25 +192,25 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
                 {i > 0 && (
                   <span
                     aria-hidden="true"
-                    className={`absolute top-[9px] right-1/2 left-[-50%] h-px
+                    className={`absolute top-3 right-1/2 left-[-50%] h-px
                       ${done || active ? 'bg-accent/40' : 'bg-line'}`}
                   />
                 )}
                 <button
                   onClick={() => n < step && setStep(n)}
-                  disabled={n > step}
+                  disabled={n > step || creating}
                   aria-current={active ? 'step' : undefined}
                   aria-label={`Step ${n}: ${s}`}
                   className="group flex flex-col items-center gap-1 w-full min-w-0 disabled:pointer-events-none"
                 >
-                  <span className={`relative w-[19px] h-[19px] rounded-full grid place-items-center
-                    text-[10px] font-semibold shrink-0 border transition-colors duration-150
+                  <span className={`relative w-6 h-6 rounded-full grid place-items-center
+                    text-label font-medium shrink-0 border transition-colors duration-150
                     ${active
                       ? 'bg-accent text-canvas border-accent'
                       : done
                         ? 'bg-accent/15 text-accent border-accent/40 group-hover:bg-accent/25'
                         : 'bg-raised text-subtle border-line'}`}>
-                    {done ? <Check className="w-2.5 h-2.5" strokeWidth={3} aria-hidden="true" /> : n}
+                    {done ? <Check className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" /> : n}
                   </span>
                   <span className={`text-label leading-none truncate max-w-full transition-colors duration-150
                     ${active ? 'text-ink font-medium' : done ? 'text-muted group-hover:text-ink' : 'text-subtle'}`}>
@@ -231,14 +223,15 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
         </ol>
 
         {/* Body */}
-        <div className="flex-1 overflow-auto p-4 sm:p-5">
+        <div className="flex-1 overflow-auto px-6 pb-6">
           {/* ── 1. Folder ─────────────────────────────────────────── */}
           {step === 1 && (
             <div className="space-y-3">
-              <nav className="flex items-center gap-0.5 flex-wrap text-meta" aria-label="Breadcrumb">
+              {browseError && <div role="alert" className="rounded-control border border-danger/25 p-4 space-y-2"><p className="text-body text-danger">{browseError}</p><button onClick={() => void loadDir(browsePath)} className="btn btn-sm btn-quiet">Retry folder</button></div>}
+              <nav className="flex items-center gap-1 flex-wrap text-meta" aria-label="Breadcrumb">
                 <button onClick={() => loadDir('/')} className="px-1 text-muted hover:text-accent transition-colors font-mono">/</button>
                 {segments.map((seg, i) => (
-                  <span key={i} className="flex items-center gap-0.5 min-w-0">
+                  <span key={i} className="flex items-center gap-1 min-w-0">
                     <button
                       onClick={() => loadDir('/' + segments.slice(0, i + 1).join('/'))}
                       className="px-1 text-muted hover:text-accent transition-colors font-mono truncate"
@@ -256,7 +249,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
                     onClick={() => loadDir(browseData.parent)}
                     className="w-full flex items-center gap-2 px-3 h-10 hover:bg-raised text-meta text-muted border-b border-line transition-colors"
                   >
-                    <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />
+                    <ArrowLeft className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />
                     Up one level
                   </button>
                 )}
@@ -292,8 +285,8 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
 
               {projectFiles.length > 0 && (
                 <div>
-                  <p className="eyebrow mb-1.5">Detected project files</p>
-                  <div className="flex flex-wrap gap-1.5">
+                  <p className="eyebrow mb-2">Detected project files</p>
+                  <div className="flex flex-wrap gap-2">
                     {projectFiles.map(f => (
                       <span key={f.path} className="pill pill-neutral font-mono">{f.name}</span>
                     ))}
@@ -327,8 +320,8 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
                       >
                         <FileCode className="w-4 h-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
                         <span className="font-mono truncate">{f.name}</span>
-                        <span className="ml-auto text-label text-subtle uppercase shrink-0">{f.type}</span>
-                        {active && <Check className="w-3.5 h-3.5 shrink-0" strokeWidth={2} aria-hidden="true" />}
+                        <span className="ml-auto text-label text-subtle shrink-0">{f.type}</span>
+                        {active && <Check className="w-4 h-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />}
                       </button>
                     );
                   })}
@@ -336,7 +329,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
               )}
 
               <div>
-                <label htmlFor="manual-script" className="eyebrow block mb-1.5">Or enter a script or command</label>
+                <label htmlFor="manual-script" className="eyebrow block mb-2">Or enter a script or command</label>
                 <input
                   id="manual-script"
                   value={manualFile}
@@ -353,7 +346,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
             <div className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor="app-name" className="eyebrow block mb-1.5">Name</label>
+                  <label htmlFor="app-name" className="eyebrow block mb-2">Name</label>
                   <input
                     id="app-name"
                     value={appName}
@@ -363,7 +356,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
                   />
                 </div>
                 <div>
-                  <label htmlFor="interp" className="eyebrow block mb-1.5">Interpreter</label>
+                  <label htmlFor="interp" className="eyebrow block mb-2">Interpreter</label>
                   <select
                     id="interp"
                     value={interpreter}
@@ -380,7 +373,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
               </div>
 
               <div>
-                <p className="eyebrow mb-1.5">Execution mode</p>
+                <p className="eyebrow mb-2">Execution mode</p>
                 <div className="grid grid-cols-2 gap-2">
                   <ModeBtn active={execMode === 'fork'} onClick={() => setExecMode('fork')}
                            title="Fork" sub="One process" />
@@ -391,7 +384,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
 
               {execMode === 'cluster' && (
                 <div>
-                  <label htmlFor="inst" className="eyebrow block mb-1.5">Instances</label>
+                  <label htmlFor="inst" className="eyebrow block mb-2">Instances</label>
                   <input id="inst" value={instances} onChange={e => setInstances(e.target.value)}
                          placeholder="max" className="field" />
                 </div>
@@ -403,13 +396,13 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
               <div className="pt-2">
                 <div className="h-px bg-line mb-3" aria-hidden="true" />
                 <p className="text-meta font-medium text-ink">Behaviour</p>
-                <p className="text-label text-subtle mt-0.5">These defaults are safe — change them only if you need to.</p>
+                <p className="text-label text-subtle mt-1">Choose when PM2 should restore or restart this app</p>
               </div>
 
               <Toggle
                 checked={saveForBoot} onChange={setSaveForBoot}
                 title="Start on boot"
-                sub="Saves the process list so PM2 restores this app after a reboot."
+                sub="Save this app to the boot list. PM2 must also be configured to start at boot."
               />
               <Toggle
                 checked={autoRestart} onChange={setAutoRestart}
@@ -430,7 +423,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
               {watchMode && (
                 <div className="space-y-3 pl-3 border-l-2 border-warning/30">
                   <div className="flex items-start gap-2 rounded-card border border-warning/25 bg-warning/5 p-3">
-                    <Target className="w-4 h-4 text-warning shrink-0 mt-0.5" strokeWidth={1.5} aria-hidden="true" />
+                    <Target className="w-4 h-4 text-warning shrink-0 mt-1" strokeWidth={1.5} aria-hidden="true" />
                     <p className="text-meta text-warning/90">
                       Watch mode restarts on <strong>any</strong> file change. If the app writes its own
                       databases, logs or caches it can restart in a loop. Smart restart is usually what you want.
@@ -444,7 +437,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
                   </div>
                   {watchType === 'all' ? (
                     <div>
-                      <label htmlFor="ignore" className="eyebrow block mb-1.5">Additional ignore patterns</label>
+                      <label htmlFor="ignore" className="eyebrow block mb-2">Additional ignore patterns</label>
                       <input id="ignore" value={ignoreWatch} onChange={e => setIgnoreWatch(e.target.value)}
                              placeholder="data/, *.json" className="field font-mono" />
                       <p className="text-label text-subtle mt-1">
@@ -453,7 +446,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
                     </div>
                   ) : (
                     <div>
-                      <label htmlFor="only" className="eyebrow block mb-1.5">Watch these paths only</label>
+                      <label htmlFor="only" className="eyebrow block mb-2">Watch these paths only</label>
                       <input id="only" value={watchOnly} onChange={e => setWatchOnly(e.target.value)}
                              placeholder="src/, index.js" className="field font-mono" />
                     </div>
@@ -479,12 +472,12 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
                 <div className="border-t border-line p-3 space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label htmlFor="maxmem" className="eyebrow block mb-1.5">Restart above memory</label>
+                      <label htmlFor="maxmem" className="eyebrow block mb-2">Restart above memory</label>
                       <input id="maxmem" value={maxMemRestart} onChange={e => setMaxMemRestart(e.target.value)}
                              placeholder="200M" className="field font-mono" />
                     </div>
                     <div>
-                      <label htmlFor="cron" className="eyebrow block mb-1.5">Scheduled restart</label>
+                      <label htmlFor="cron" className="eyebrow block mb-2">Scheduled restart</label>
                       <input id="cron" value={cronRestart} onChange={e => setCronRestart(e.target.value)}
                              placeholder="0 0 * * *" className="field font-mono" />
                       <p className="text-label text-subtle mt-1">Cron expression, e.g. 0 0 * * * for nightly.</p>
@@ -492,32 +485,32 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
                   </div>
 
                   <div>
-                    <label htmlFor="nodeargs" className="eyebrow block mb-1.5">Node arguments</label>
+                    <label htmlFor="nodeargs" className="eyebrow block mb-2">Node arguments</label>
                     <input id="nodeargs" value={nodeArgs} onChange={e => setNodeArgs(e.target.value)}
                            placeholder="--max-old-space-size=4096" className="field font-mono" />
                   </div>
 
                   <div>
-                    <div className="flex items-center justify-between mb-1.5">
+                    <div className="flex items-center justify-between mb-2">
                       <p className="eyebrow">Environment variables</p>
                       <button
                         onClick={() => setEnvVars([...envVars, { key: '', value: '' }])}
                         className="btn btn-sm btn-quiet"
                       >
-                        <Plus className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" /> Add
+                        <Plus className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" /> Add
                       </button>
                     </div>
                     {envVars.length === 0 && (
                       <p className="text-meta text-subtle">None set. The app inherits a clean environment.</p>
                     )}
                     {envVars.map((v, i) => (
-                      <div key={i} className="flex gap-2 mb-1.5">
+                      <div key={i} className="flex gap-2 mb-2">
                         <input
                           value={v.key}
                           onChange={e => {
                             const next = [...envVars]; next[i] = { ...next[i], key: e.target.value }; setEnvVars(next);
                           }}
-                          placeholder="KEY" aria-label={`Variable ${i + 1} name`}
+                          placeholder="Key" aria-label={`Environment variable ${i + 1} name`}
                           className="field flex-1 font-mono !h-9"
                         />
                         <input
@@ -525,7 +518,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
                           onChange={e => {
                             const next = [...envVars]; next[i] = { ...next[i], value: e.target.value }; setEnvVars(next);
                           }}
-                          placeholder="value" aria-label={`Variable ${i + 1} value`}
+                          placeholder="Value" aria-label={`Environment variable ${i + 1} value`}
                           className="field flex-1 font-mono !h-9"
                         />
                         <button
@@ -552,7 +545,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
                 <Rev k="Directory" v={targetDir} mono />
                 <Rev k="Interpreter" v={interpreter} />
                 <Rev k="Mode" v={execMode === 'cluster' ? `cluster × ${instances}` : 'fork'} />
-                <Rev k="On boot" v={saveForBoot ? 'Saved — restored at boot' : 'Not saved'} />
+                <Rev k="On boot" v={saveForBoot ? 'Save to boot list (requires PM2 boot setup)' : 'Not saved'} />
                 <Rev k="On crash" v={autoRestart ? 'Restart automatically' : 'Stay down'} />
                 {smartRestart && <Rev k="Smart restart" v="Enabled" />}
                 {watchMode && <Rev k="Watch" v={watchType === 'all' ? 'All files' : watchOnly || 'Selected paths'} />}
@@ -563,7 +556,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
 
               {envVars.filter(v => v.key).length > 0 && (
                 <div className="rounded-card border border-line bg-surface p-3">
-                  <p className="eyebrow mb-1.5">Environment</p>
+                  <p className="eyebrow mb-2">Environment</p>
                   {envVars.filter(v => v.key).map((v, i) => (
                     <p key={i} className="text-meta font-mono">
                       <span className="text-accent">{v.key}</span>
@@ -578,9 +571,10 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between gap-3 px-4 sm:px-5 h-16 border-t border-line shrink-0">
+        <div className="flex items-center justify-between gap-3 px-6 h-16 border-t border-line shrink-0">
           <button
             onClick={() => (step > 1 ? setStep(step - 1) : onClose())}
+            disabled={creating}
             className="btn btn-quiet"
           >
             {step > 1 ? 'Back' : 'Cancel'}
@@ -606,8 +600,7 @@ export function NewAppWizard({ onClose, onCreated }: Props) {
             </button>
           )}
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -617,12 +610,12 @@ function ModeBtn({ active, onClick, title, sub }: {
   return (
     <button
       onClick={onClick}
-      className={`text-left px-3 py-2.5 rounded-control border transition-colors
+      className={`text-left px-3 py-3 rounded-control border transition-colors
         ${active ? 'border-accent/40 bg-accent/[0.07]' : 'border-line bg-surface hover:border-line-strong'}`}
       aria-pressed={active}
     >
       <span className={`block text-body font-medium ${active ? 'text-accent' : 'text-ink'}`}>{title}</span>
-      <span className="block text-label text-subtle mt-0.5">{sub}</span>
+      <span className="block text-label text-subtle mt-1">{sub}</span>
     </button>
   );
 }
@@ -636,11 +629,11 @@ function Toggle({ checked, onChange, title, sub }: {
         type="checkbox"
         checked={checked}
         onChange={e => onChange(e.target.checked)}
-        className="accent-accent w-4 h-4 mt-0.5 shrink-0"
+        className="accent-accent w-4 h-4 mt-1 shrink-0"
       />
       <span className="min-w-0">
         <span className="block text-body font-medium text-ink">{title}</span>
-        <span className="block text-meta text-muted mt-0.5">{sub}</span>
+        <span className="block text-meta text-muted mt-1">{sub}</span>
       </span>
     </label>
   );
@@ -648,7 +641,7 @@ function Toggle({ checked, onChange, title, sub }: {
 
 function Rev({ k, v, mono }: { k: string; v: string; mono?: boolean }) {
   return (
-    <div className="flex items-start justify-between gap-3 px-3 py-2.5">
+    <div className="flex items-start justify-between gap-3 px-3 py-3">
       <dt className="text-meta text-muted shrink-0">{k}</dt>
       <dd className={`text-meta text-ink text-right break-all ${mono ? 'font-mono' : ''}`}>{v || '—'}</dd>
     </div>
